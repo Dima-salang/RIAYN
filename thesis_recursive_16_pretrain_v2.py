@@ -1,0 +1,4193 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Looped-Depth Language Models: Pretraining, Supervised Fine-Tuning,
+Rejection-Sampling Fine-Tuning, and Evaluation
+============================================================================
+
+A reproducible, configurable research codebase for three decoder-only
+architectures that share one transformer block implementation:
+
+1. ``vanilla``       -- a standard pre-norm decoder with ``n_layer`` unique
+                        blocks (GPT/LLaMA-style).
+2. ``simplelooped``  -- ``n_layer`` unique blocks applied ``n_passes`` times
+                        (weight sharing; ALBERT/Universal-Transformer family).
+3. ``recursive``     -- a two-timescale coupled recurrence: an inner latent
+                        state ``z`` is updated ``max_z_steps`` times, then an
+                        outer state ``y`` is updated once, for ``max_y_steps``
+                        outer steps.  Every update reuses the same ``n_layer``
+                        blocks.  This is a finite-depth looped model, *not* a
+                        Deep Equilibrium model: no fixed point is solved and
+                        no implicit-function gradients are used.
+
+Scientific scope and honest claims
+----------------------------------
+* The recurrence is depth-wise, not time-wise.  Each token starts from
+  ``y_0 = z_0 = 0``; the model does not carry hidden state across batches.
+  The previous version did carry detached states across minibatches, which
+  couples IID samples and is not part of the architecture.  That behavior
+  has been removed.
+* "ACT" (Adaptive Computation Time; Graves 2016) was declared in the old
+  code but never implemented: the halting head ``W_h`` was created and then
+  overwritten by the global initializer, and ``act_epsilon``/``act_tau``
+  were unused.  Here ACT is an explicit, off-by-default option with the
+  standard per-token halting distribution and ponder cost.  If you enable
+  it, read the loss code; if you do not, no halting head exists.
+* The "RAFT" stage in the old code is not RAFT and not reinforcement
+  learning.  It is rejection-sampling fine-tuning (a.k.a. expert iteration
+  or STaR/RFT): sample trajectories, keep those whose final answer matches
+  the label, then run supervised fine-tuning on the kept trajectories.
+  See Zelikman et al. (2022), Dong et al. (2023), Yuan et al. (2023).
+* Deep supervision (a cross-entropy term at every outer step) is optional
+  and configurable.  The final-step loss is reported separately because it
+  is the metric comparable across architectures; averaging CE over depths
+  and exponentiating is *not* the perplexity of a single distribution.
+
+Key correctness fixes relative to the original Colab export
+------------------------------------------------------------
+* Removed hard-coded Hugging Face and Weights & Biases credentials.
+* Removed Colab shell magics from the Python module; installation belongs in
+  the notebook or environment, not in library code.
+* One ``Attention`` implementation with optional KV cache, GQA, padding
+  masks, absolute position ids, and PyTorch SDPA (``enable_gqa`` when
+  available) replaces four near-duplicate attention classes.
+* One RoPE implementation with explicit ``[B, L, H, D]`` layout replaces two
+  fragile implementations that guessed the layout from tensor shapes.
+* Training and inference now run the *same* number of outer steps (the old
+  inference path ran ``T - 1``).
+* The data pipeline is worker- and rank-sharded; the old ``IterableDataset``
+  duplicated the full stream in every DataLoader worker.
+* SFT loss masks include the EOS token; the old offset-based mask skipped
+  special tokens, so the model was never trained to stop.
+* Checkpoints contain model, optimizer, scaler, scheduler, step, epoch,
+  configuration, and RNG state, and are written atomically.
+* Gradient accumulation uses one optimizer step per ``grad_accum``
+  microbatches with correct scaling and clipping.
+* Non-finite losses are detected before backward; the old code scanned every
+  gradient tensor on every step (a GPU synchronization per parameter).
+* Evaluation uses official test/validation splits, reports Wilson 95%
+  confidence intervals and invalid-output rates, and never selects
+  checkpoints on test data.
+* ``--self-test`` checks RoPE, causality, KV-cache equivalence, loss masking,
+  and gradient flow on CPU without downloading anything.
+
+Mathematical conventions
+------------------------
+* RoPE (Su et al., 2021) rotates interleaved pairs ``(x_{2i}, x_{2i+1})`` by
+  angle ``pos * theta^{-2i/d}``.  The rotation preserves the L2 norm of each
+  head vector.
+* RMSNorm (Zhang & Sennrich, 2019): ``x / sqrt(mean(x^2) + eps) * g``,
+  computed in float32 and returned in the input dtype.
+* SwiGLU (Shazeer, 2020): ``W3( SiLU(W1 x) * (W2 x) )`` with
+  ``d_ff = ceil((8/3) d_model / multiple_of) * multiple_of``, which keeps the
+  parameter count close to a 4d classical FFN.
+* GQA (Ainslie et al., 2023): ``n_head`` query heads share ``n_kv_head``
+  key/value heads; ``n_head % n_kv_head == 0``.
+* Causal attention is computed with ``F.scaled_dot_product_attention``
+  (Dao et al., 2022).  For a decode step with a cache, ``is_causal=False`` is
+  correct because the query is the newest token and all cached keys are in
+  its past.  For chunked prefill with a non-empty cache, an explicit
+  bottom-right-aligned mask is built.
+* AdamW (Loshchilov & Hutter, 2019) with linear warmup and cosine decay to
+  ``min_lr_ratio * lr`` (Vaswani et al., 2017; SGDR, Loshchilov & Hutter,
+  2017).  Weight decay is applied to matrix weights only, never to
+  embeddings, norms, or biases.
+
+Compute accounting
+------------------
+Let ``B = n_layer`` be the number of *unique* blocks and ``A`` the number of
+block applications per token:
+
+    vanilla:       A = B
+    simplelooped:  A = B * n_passes
+    recursive:     A = B * max_y_steps * (max_z_steps + 1)
+
+The recursive default (B=8, T=4, n=3) performs 128 block applications, not
+16.  The old ``total_unrolled_layers = n_layer * max_y_steps`` comment was
+therefore wrong.  ``compute_report`` prints parameters, applications, an
+estimate of training FLOPs, and KV-cache size so that comparisons can be
+made parameter-matched (same B) or compute-matched (same A) explicitly.
+Training FLOPs are approximated as ``6 * N_eff * tokens`` (Kaplan et al.,
+2020), where ``N_eff`` counts block parameters once per application plus
+embedding/head parameters once.
+
+Usage
+-----
+Install (CPU example; use the official CUDA wheel for a GPU)::
+
+    python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+    python -m pip install "pydantic>=2" numpy pyyaml tqdm
+    # optional, only for real data / real tokenizers / logging:
+    python -m pip install datasets transformers wandb
+
+Validate the implementation without network access::
+
+    python thesis_recursive_16_pretrain_v2.py self-test
+    python thesis_recursive_16_pretrain_v2.py smoke-test
+
+Pretrain, fine-tune, evaluate::
+
+    python thesis_recursive_16_pretrain_v2.py train --arch recursive --phase pretrain \
+        --tokenizer modern_reasoning_tokenizer.json --steps 50000
+    python thesis_recursive_16_pretrain_v2.py train --arch recursive --phase sft \
+        --tokenizer modern_reasoning_tokenizer.json \
+        --init-checkpoint checkpoints/pretrain_last.pt --steps 2000
+    python thesis_recursive_16_pretrain_v2.py mine --checkpoint checkpoints/sft_best.pt
+    python thesis_recursive_16_pretrain_v2.py eval --checkpoint checkpoints/sft_best.pt
+
+Distributed (one process per GPU)::
+
+    torchrun --standalone --nproc_per_node=4 thesis_recursive_16_pretrain_v2.py \
+        train --arch recursive --phase pretrain
+
+Jupyter
+-------
+Either run a cell with ``%run thesis_recursive_16_pretrain_v2.py smoke-test``
+or import the module and call ``main([...])``; no top-level side effects run
+on import.  See ``README``-style notes at the bottom of this docstring:
+``main`` is the only entry point and returns a process exit code.
+
+References
+----------
+Vaswani et al. (2017) Attention Is All You Need; Dehghani et al. (2018)
+Universal Transformers; Lan et al. (2019) ALBERT; Bai et al. (2019) Deep
+Equilibrium Models; Su et al. (2021) RoFormer; Zhang & Sennrich (2019) Root
+Mean Square Layer Normalization; Shazeer (2020) GLU Variants Improve
+Transformer; Ainslie et al. (2023) GQA; Dao et al. (2022) FlashAttention;
+Loshchilov & Hutter (2019) Decoupled Weight Decay; Kaplan et al. (2020)
+Scaling Laws; Hoffmann et al. (2022) Chinchilla; Graves (2016) Adaptive
+Computation Time; Zelikman et al. (2022) STaR; Dong et al. (2023) RAFT;
+Yuan et al. (2023) RFT; Geiping et al. (2025) recurrent-depth latent
+reasoning; Wilson (1927) score interval; McNemar (1947) paired test.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import functools
+import hashlib
+import json
+import logging
+import math
+import os
+import random
+import re
+import tempfile
+import zlib
+from collections import deque
+from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
+from fractions import Fraction
+from pathlib import Path
+from typing import Any, Callable, Iterable, Iterator, Literal, Sequence
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from pydantic import BaseModel, ConfigDict, Field, computed_field, model_validator
+from torch.utils.data import DataLoader, IterableDataset, get_worker_info
+from torch.utils.checkpoint import checkpoint as activation_checkpoint
+
+try:  # PyYAML is only needed for --config files.
+    import yaml
+except ImportError:  # pragma: no cover
+    yaml = None  # type: ignore[assignment]
+
+LOGGER = logging.getLogger("looped-lm")
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+
+class DataConfig(BaseModel):
+    """Data loading, packing, and holdout configuration.
+
+    ``holdout_permille`` defines a deterministic document-level holdout: a
+    document with stable hash bucket below the threshold is used for
+    validation, and training skips it.  This is preferable to consuming the
+    first N training batches as validation (the old behavior), which makes the
+    validation set depend on batch order and silently removes it from
+    training.  For publishable numbers, prefer official validation splits
+    where they exist.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    seq_len: int = Field(default=512, gt=0)
+    batch_size: int = Field(default=8, gt=0)
+    grad_accum: int = Field(default=8, gt=0)
+    num_workers: int = Field(default=0, ge=0)
+    prefetch_factor: int | None = Field(default=None, ge=0)
+    tokenizer_batch_size: int = Field(default=64, ge=1)
+    shuffle_buffer: int = Field(default=500, ge=1)
+    val_batches: int = Field(default=20, ge=1)
+    holdout_permille: int = Field(default=10, ge=0, le=500)
+    drop_last: bool = True
+    pin_memory: bool = True
+
+    @model_validator(mode="after")
+    def _prefetch(self) -> "DataConfig":
+        if self.num_workers == 0 and self.prefetch_factor not in (None, 0):
+            raise ValueError("prefetch_factor must be None when num_workers == 0")
+        if self.num_workers > 0 and self.prefetch_factor is None:
+            object.__setattr__(self, "prefetch_factor", 2)
+        return self
+
+
+class ModelConfig(BaseModel):
+    """Architecture configuration shared by all three model families.
+
+    Only the fields relevant to ``arch`` are used; the rest are ignored and
+    documented as such.  ``d_ff``, ``head_dim``, ``block_applications``, and
+    ``param_estimate`` are derived, never hand-set.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    arch: Literal["vanilla", "simplelooped", "recursive"] = "recursive"
+    vocab_size: int = Field(default=16384, gt=0)
+    d_model: int = Field(default=512, gt=0)
+    n_head: int = Field(default=8, gt=0)
+    n_kv_head: int = Field(default=2, gt=0)
+    n_layer: int = Field(default=8, gt=0)
+    max_seq_len: int = Field(default=512, gt=0)
+    multiple_of: int = Field(default=128, gt=0)
+
+    dropout: float = Field(default=0.0, ge=0.0, le=1.0)
+    attention_dropout: float = Field(default=0.0, ge=0.0, le=1.0)
+    rope_theta: float = Field(default=10000.0, gt=0.0)
+    tie_embeddings: bool = True
+    attention_type: Literal["gqa", "mha"] = "gqa"
+    residual_init_scale: float | None = Field(default=None, gt=0.0)
+    # Loss regularizers live on the model because the model computes its own
+    # deep-supervision loss.  ``ExperimentConfig`` mirrors TrainConfig values
+    # into these fields so there is one source of truth.
+    label_smoothing: float = Field(default=0.0, ge=0.0, lt=1.0)
+    z_loss: float = Field(default=0.0, ge=0.0)
+
+    # simplelooped
+    n_passes: int = Field(default=2, gt=0)
+    # recursive
+    max_y_steps: int = Field(default=4, gt=0)
+    max_z_steps: int = Field(default=3, gt=0)
+    use_act: bool = False
+    act_tau: float = Field(default=0.01, ge=0.0)
+    # ``deep_supervision`` is ignored when use_act=True: ACT per-token halting
+    # weights define the depth mixture instead.
+    deep_supervision: Literal["uniform", "last", "decay"] = "uniform"
+    truncate_recurrence: bool = False
+    gradient_checkpointing: bool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_derived(cls, data: Any) -> Any:
+        # Config files written by this script include computed fields so the
+        # effective architecture is auditable.  Accept them on reload instead
+        # of failing with extra="forbid".
+        if isinstance(data, dict):
+            return {
+                k: v for k, v in data.items()
+                if k not in {"head_dim", "d_ff", "block_applications",
+                             "unique_blocks", "param_estimate"}
+            }
+        return data
+
+    @model_validator(mode="after")
+    def _validate(self) -> "ModelConfig":
+        if self.attention_type == "mha":
+            object.__setattr__(self, "n_kv_head", self.n_head)
+        if self.d_model % self.n_head != 0:
+            raise ValueError(
+                f"d_model ({self.d_model}) must be divisible by n_head ({self.n_head})"
+            )
+        if self.n_head % self.n_kv_head != 0:
+            raise ValueError(
+                f"n_head ({self.n_head}) must be divisible by n_kv_head ({self.n_kv_head})"
+            )
+        if self.head_dim % 2 != 0:
+            raise ValueError(
+                f"head_dim ({self.head_dim}) must be even for interleaved RoPE"
+            )
+        if self.head_dim < 16:
+            LOGGER.warning("head_dim=%d is very small; quality may suffer", self.head_dim)
+        if self.use_act and self.arch != "recursive":
+            raise ValueError("use_act is only implemented for arch='recursive'")
+        return self
+
+    @computed_field
+    @property
+    def head_dim(self) -> int:
+        return self.d_model // self.n_head
+
+    @computed_field
+    @property
+    def d_ff(self) -> int:
+        # (8/3)d rounded up to a hardware-friendly multiple (Shazeer 2020).
+        hidden = int(2 * self.d_model * 4 / 3)
+        return self.multiple_of * ((hidden + self.multiple_of - 1) // self.multiple_of)
+
+    @computed_field
+    @property
+    def block_applications(self) -> int:
+        """Number of times the shared block stack is applied per token."""
+        if self.arch == "vanilla":
+            return self.n_layer
+        if self.arch == "simplelooped":
+            return self.n_layer * self.n_passes
+        return self.n_layer * self.max_y_steps * (self.max_z_steps + 1)
+
+    @computed_field
+    @property
+    def unique_blocks(self) -> int:
+        return self.n_layer
+
+    @computed_field
+    @property
+    def param_estimate(self) -> int:
+        """Analytic parameter count (no buffers, no tied head duplicate)."""
+        d, hd, kv = self.d_model, self.head_dim, self.n_kv_head
+        attn = d * d + 2 * d * kv * hd + d * d  # q, k, v, o
+        ffn = 3 * d * self.d_ff
+        block = attn + ffn + 2 * d  # two RMSNorm gains
+        embed = self.vocab_size * d
+        head = 0 if self.tie_embeddings else self.vocab_size * d
+        return embed + block * self.n_layer + d + head
+
+    def kv_cache_bytes(self, seq_len: int, batch_size: int, dtype_bytes: int = 2) -> int:
+        """Upper bound for the recurrent KV cache (all steps, all layers)."""
+        if self.arch == "vanilla":
+            entries = self.n_layer
+        elif self.arch == "simplelooped":
+            entries = self.n_layer * self.n_passes
+        else:
+            entries = self.n_layer * self.max_y_steps * (self.max_z_steps + 1)
+        return entries * 2 * batch_size * seq_len * self.n_kv_head * self.head_dim * dtype_bytes
+
+    def compute_matched_vanilla(self) -> "ModelConfig":
+        """A vanilla model with the same block applications (more parameters).
+
+        Parameter-matched comparisons use ``n_layer`` unchanged; this factory
+        is for compute-matched comparisons and makes the trade-off explicit.
+        """
+        return self.model_copy(update={"arch": "vanilla", "n_layer": self.block_applications})
+
+    def param_matched_vanilla(self) -> "ModelConfig":
+        """A vanilla model with the same unique blocks (same parameter count)."""
+        return self.model_copy(update={"arch": "vanilla"})
+
+
+class TrainConfig(BaseModel):
+    """Optimization and bookkeeping configuration."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    phase: Literal["pretrain", "sft", "rl"] = "pretrain"
+    lr: float = Field(default=4e-4, gt=0.0)
+    min_lr_ratio: float = Field(default=0.2, ge=0.0, le=1.0)
+    warmup_ratio: float = Field(default=0.05, ge=0.0, le=1.0)
+    steps: int = Field(default=50_000, gt=0)
+    epochs: int = Field(default=1, gt=0)
+    log_every: int = Field(default=50, gt=0)
+    eval_every: int = Field(default=500, gt=0)
+    checkpoint_every: int = Field(default=500, gt=0)
+    keep_last_n: int = Field(default=3, ge=1)
+    seed: int = 1026
+    precision: Literal["fp32", "fp16", "bf16"] = "bf16"
+    compile: bool = False
+    deterministic: bool = False
+    tf32: bool = True
+    grad_clip: float = Field(default=1.0, ge=0.0)
+    weight_decay: float = Field(default=0.1, ge=0.0)
+    beta1: float = Field(default=0.9, ge=0.0, lt=1.0)
+    beta2: float = Field(default=0.95, ge=0.0, lt=1.0)
+    adam_eps: float = Field(default=1e-8, gt=0.0)
+    label_smoothing: float = Field(default=0.0, ge=0.0, lt=1.0)
+    z_loss: float = Field(default=0.0, ge=0.0)
+    early_stop_patience: int = Field(default=0, ge=0)
+    resume: bool = False
+    reset_optimizer: bool = False
+    log_layer_gnorms: bool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_derived(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            return {k: v for k, v in data.items() if k not in {"warmup_steps", "min_lr"}}
+        return data
+
+    @computed_field
+    @property
+    def warmup_steps(self) -> int:
+        return max(1, int(self.warmup_ratio * self.steps))
+
+    @computed_field
+    @property
+    def min_lr(self) -> float:
+        return self.lr * self.min_lr_ratio
+
+    @classmethod
+    def for_phase(cls, phase: Literal["pretrain", "sft", "rl"]) -> "TrainConfig":
+        """Phase-appropriate defaults, kept explicit instead of via subclassing.
+
+        Subclassing Pydantic models to change defaults (the old approach) makes
+        the effective configuration hard to audit.  This factory is explicit.
+        """
+        if phase == "pretrain":
+            return cls(phase=phase)
+        if phase == "sft":
+            return cls(
+                phase=phase,
+                lr=2e-5,
+                steps=2000,
+                eval_every=200,
+                checkpoint_every=200,
+                reset_optimizer=True,
+            )
+        return cls(
+            phase=phase,
+            lr=1.5e-5,
+            steps=500,
+            eval_every=100,
+            checkpoint_every=100,
+        )
+
+
+class ExperimentConfig(BaseModel):
+    """Top-level experiment configuration, loadable from YAML/JSON."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    run_name: str = "recursive-16-pretrain"
+    output_dir: str = "runs"
+    tokenizer_path: str = "modern_reasoning_tokenizer.json"
+    # A bare tokenizer.json does not carry tokenizer_config.json's EOS/pad
+    # assignment.  Set these explicitly for unusual tokenizers; otherwise the
+    # loader infers common EOS spellings and reuses EOS as padding.
+    tokenizer_eos_token: str | None = None
+    tokenizer_pad_token: str | None = None
+    init_checkpoint: str | None = None
+    data: DataConfig = Field(default_factory=DataConfig)
+    model: ModelConfig = Field(default_factory=ModelConfig)
+    train: TrainConfig = Field(default_factory=TrainConfig)
+
+    wandb_project: str = "looped-depth-lm"
+    wandb_mode: Literal["online", "offline", "disabled"] = "disabled"
+    eval_limit: int | None = Field(default=None, gt=0)
+    save_predictions: bool = True
+    eval_temperature: float = Field(default=0.0, ge=0.0)
+
+    mined_data_path: str = "data/mined_gsm8k.jsonl"
+    mined_weight: float = Field(default=0.5, ge=0.0, le=1.0)
+    mine_limit: int = Field(default=1000, gt=0)
+    mine_samples_per_prompt: int = Field(default=4, gt=0)
+    mine_temperature: float = Field(default=0.7, gt=0.0)
+    mine_top_p: float = Field(default=0.9, gt=0.0, le=1.0)
+
+    @model_validator(mode="after")
+    def _validate(self) -> "ExperimentConfig":
+        if self.model.max_seq_len < self.data.seq_len:
+            # Keep the model window and the packed sequence length coherent.
+            object.__setattr__(self.model, "max_seq_len", self.data.seq_len)
+        # Single source of truth for loss regularizers: the Trainer config.
+        object.__setattr__(self.model, "label_smoothing", self.train.label_smoothing)
+        object.__setattr__(self.model, "z_loss", self.train.z_loss)
+        if self.train.phase == "sft" and self.init_checkpoint is None and not self.train.resume:
+            LOGGER.warning("SFT without init_checkpoint starts from random weights")
+        return self
+
+    def to_dict(self) -> dict[str, Any]:
+        return self.model_dump(mode="json")
+
+    @classmethod
+    def from_file(cls, path: str | Path) -> "ExperimentConfig":
+        path = Path(path)
+        raw = path.read_text(encoding="utf-8")
+        if path.suffix in {".yaml", ".yml"}:
+            if yaml is None:
+                raise RuntimeError("PyYAML is required for YAML configs")
+            data = yaml.safe_load(raw)
+        elif path.suffix == ".json":
+            data = json.loads(raw)
+        else:
+            raise ValueError(f"Unsupported config extension: {path.suffix}")
+        return cls.model_validate(data)
+
+
+# ---------------------------------------------------------------------------
+# Small utilities
+# ---------------------------------------------------------------------------
+
+
+def configure_logging(verbose: bool = False) -> None:
+    logging.basicConfig(
+        level=logging.DEBUG if verbose else logging.INFO,
+        format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+        datefmt="%H:%M:%S",
+        force=True,
+    )
+
+
+def set_seed(seed: int, deterministic: bool = False) -> None:
+    """Seed Python, NumPy, and PyTorch (including all CUDA devices).
+
+    ``deterministic=True`` requests deterministic kernels.  Note that
+    FlashAttention's backward pass is not bitwise deterministic, so enabling
+    this can force slower math kernels; the trade-off is documented rather
+    than hidden.
+    """
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.deterministic = deterministic
+    torch.backends.cudnn.benchmark = not deterministic
+    if deterministic:
+        os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+        try:
+            torch.use_deterministic_algorithms(True, warn_only=True)
+        except Exception as exc:  # pragma: no cover - platform dependent
+            LOGGER.warning("Could not enable deterministic algorithms: %s", exc)
+
+
+def configure_backends(tf32: bool = True) -> None:
+    """Enable TF32 matmuls on Ampere+ and let SDPA choose its backend."""
+    if torch.cuda.is_available():
+        torch.backends.cuda.matmul.allow_tf32 = tf32
+        torch.backends.cudnn.allow_tf32 = tf32
+        torch.set_float32_matmul_precision("high" if tf32 else "highest")
+
+
+def resolve_device(requested: str = "auto") -> torch.device:
+    if requested != "auto":
+        return torch.device(requested)
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
+
+
+def autocast_context(device: torch.device, precision: str):
+    """Return an autocast context (or a null context for fp32).
+
+    bf16 is supported on CPU and on Ampere+ GPUs and needs no gradient
+    scaling.  fp16 is CUDA-only in this codebase and uses GradScaler.
+    """
+    if precision == "fp32":
+        return contextlib.nullcontext()
+    dtype = torch.bfloat16 if precision == "bf16" else torch.float16
+    enabled = device.type == "cuda" or (device.type == "cpu" and precision == "bf16")
+    return torch.autocast(device_type=device.type, dtype=dtype, enabled=enabled)
+
+
+def make_grad_scaler(device: torch.device, precision: str):
+    """GradScaler for fp16 CUDA; a disabled scaler elsewhere (no-op API)."""
+    enabled = device.type == "cuda" and precision == "fp16"
+    return torch.amp.GradScaler(device.type, enabled=enabled)
+
+
+def count_parameters(model: nn.Module) -> tuple[int, int]:
+    total = sum(p.numel() for p in model.parameters())
+    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    return total, trainable
+
+
+def fmt_int(n: float) -> str:
+    for unit in ("", "K", "M", "B", "T"):
+        if abs(n) < 1000:
+            return f"{n:.2f}{unit}"
+        n /= 1000
+    return f"{n:.2f}P"
+
+
+def clean_text(text: str) -> str:
+    """Undo byte-level BPE display artifacts without destroying whitespace.
+
+    The old code called ``.replace(" ", "")`` before parsing answers, which
+    corrupts code, units, and multi-token numbers.  This helper only fixes the
+    two byte-level markers and normalizes line endings.
+    """
+    return text.replace("Ġ", " ").replace("Ċ", "\n").replace("\r\n", "\n")
+
+
+def sha256_file(path: str | Path) -> str | None:
+    p = Path(path)
+    if not p.exists():
+        return None
+    h = hashlib.sha256()
+    with p.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def atomic_torch_save(obj: Any, path: str | Path) -> None:
+    """Write to a temporary file in the same directory, then replace."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    torch.save(obj, tmp)
+    os.replace(tmp, path)
+
+
+def get_rng_state() -> dict[str, Any]:
+    """Capture RNG state using only checkpoint-safe primitives.
+
+    ``np.random.get_state`` contains an ndarray, which ``torch.load`` with
+    ``weights_only=True`` may reject.  Store the array as a list and rebuild
+    it in ``set_rng_state``.
+    """
+    np_name, np_keys, np_pos, np_has_gauss, np_cached = np.random.get_state()
+    state: dict[str, Any] = {
+        "python": random.getstate(),
+        "numpy": {
+            "name": np_name, "keys": np_keys.tolist(), "pos": int(np_pos),
+            "has_gauss": int(np_has_gauss), "cached_gaussian": float(np_cached),
+        },
+        "torch": torch.get_rng_state(),
+    }
+    if torch.cuda.is_available():
+        state["cuda"] = torch.cuda.get_rng_state_all()
+    return state
+
+
+def set_rng_state(state: dict[str, Any]) -> None:
+    random.setstate(state["python"])
+    np_state = state["numpy"]
+    if isinstance(np_state, dict):
+        np.random.set_state((
+            np_state["name"], np.asarray(np_state["keys"], dtype=np.uint32),
+            np_state["pos"], np_state["has_gauss"], np_state["cached_gaussian"],
+        ))
+    else:  # backwards compatibility with old checkpoints
+        np.random.set_state(np_state)
+    torch.set_rng_state(state["torch"])
+    if "cuda" in state and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all(state["cuda"])
+
+
+def estimate_training_flops(cfg: ModelConfig, tokens: int) -> float:
+    """Approximate training FLOPs: 6 * N_eff * tokens (Kaplan et al., 2020).
+
+    ``N_eff`` counts block parameters once per application, so a looped model
+    is charged for the compute it actually performs, not for its unique
+    parameter count alone.  Attention's quadratic term is reported separately
+    by ``compute_report`` because it depends on sequence length.
+    """
+    d, hd, kv = cfg.d_model, cfg.head_dim, cfg.n_kv_head
+    attn = d * d + 2 * d * kv * hd + d * d
+    ffn = 3 * d * cfg.d_ff
+    block = attn + ffn + 2 * d
+    n_eff = block * cfg.block_applications + cfg.vocab_size * d
+    return 6.0 * n_eff * tokens
+
+
+def print_compute_report(cfg: ModelConfig) -> None:
+    """Print parameter, application, FLOP, and cache accounting."""
+    params = cfg.param_estimate
+    apps = cfg.block_applications
+    tokens = 1
+    flops_per_token = estimate_training_flops(cfg, tokens)
+    cache_mb = cfg.kv_cache_bytes(cfg.max_seq_len, 1) / (1024**2)
+    LOGGER.info("architecture        : %s", cfg.arch)
+    LOGGER.info("unique blocks       : %d", cfg.unique_blocks)
+    LOGGER.info("block applications  : %d per token", apps)
+    LOGGER.info("parameters (approx) : %s", fmt_int(params))
+    LOGGER.info("training FLOPs/token: %s", fmt_int(flops_per_token))
+    LOGGER.info("KV cache @ len %d  : %.1f MiB per sequence", cfg.max_seq_len, cache_mb)
+    if cfg.arch == "recursive":
+        LOGGER.info(
+            "depth formula       : %d blocks * %d y-steps * (%d z-steps + 1)",
+            cfg.n_layer, cfg.max_y_steps, cfg.max_z_steps,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Tokenizer and chat serialization
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ChatTemplate:
+    """A minimal, explicit chat serialization.
+
+    The same template is used for pretraining-style SFT data, evaluation
+    prompts, and generation prompts.  The old code trained on ``"Assistant: "``
+    but generated from ``"Assistant: \n"``; that distribution shift is a
+    silent evaluation bug.
+    """
+
+    system_prefix: str = "System: "
+    user_prefix: str = "User: "
+    assistant_prefix: str = "Assistant: "
+    turn_sep: str = "\n\n"
+
+
+def _encode(tok: Any, text: str) -> list[int]:
+    return list(tok.encode(text, add_special_tokens=False))
+
+
+def validate_tokenizer(tok: Any) -> tuple[int, int, int]:
+    """Return ``(vocab_size, pad_id, eos_id)`` after enforcing requirements."""
+    if tok.eos_token_id is None:
+        raise ValueError("Tokenizer must define an EOS token")
+    if tok.pad_token_id is None:
+        # Reuse EOS instead of adding a new vocabulary row: adding a pad token
+        # silently changes vocab_size and invalidates pretrained checkpoints.
+        tok.pad_token = tok.eos_token
+    pad_id, eos_id = int(tok.pad_token_id), int(tok.eos_token_id)
+    if pad_id == eos_id:
+        LOGGER.warning("pad_token_id == eos_token_id; padding will be masked by loss_mask")
+    return len(tok), pad_id, eos_id
+
+
+def load_tokenizer(
+    path: str | Path, fallback_gpt2: bool = False,
+    eos_token: str | None = None, pad_token: str | None = None,
+) -> Any:
+    """Load a fast tokenizer from a tokenizer.json.
+
+    ``fallback_gpt2`` exists for explicitly configured experiments only.  It is
+    off by default: silently substituting GPT-2 after a typo in the tokenizer
+    path changes the entire token distribution and invalidates comparison with
+    earlier checkpoints.  EOS/pad are explicit when supplied; otherwise common
+    EOS spellings are inferred because a bare tokenizer.json has no
+    tokenizer_config.json to declare them.
+
+    The original notebook embedded a Google Drive download and credentials.
+    Those are environment concerns, not model code.  Pin the tokenizer file
+    and record its SHA-256 in run metadata for reproducibility.
+    """
+    try:
+        from transformers import AutoTokenizer, PreTrainedTokenizerFast
+    except ImportError as exc:  # pragma: no cover - environment dependent
+        raise RuntimeError(
+            "transformers is required for real tokenizers. Install it with "
+            "`pip install transformers`, or run `--smoke-test` for the offline path."
+        ) from exc
+
+    path = Path(path)
+    if path.exists():
+        # Load the tokenizer exactly as trained; only fill special tokens if
+        # they are absent.
+        tok = PreTrainedTokenizerFast(tokenizer_file=str(path))
+        vocab = tok.get_vocab()
+        if eos_token and eos_token not in vocab:
+            raise ValueError(f"--eos-token {eos_token!r} is not in {path}'s vocabulary")
+        if pad_token and pad_token not in vocab:
+            raise ValueError(f"--pad-token {pad_token!r} is not in {path}'s vocabulary")
+        if eos_token:
+            tok.eos_token = eos_token
+        if pad_token:
+            tok.pad_token = pad_token
+        if tok.eos_token_id is None:
+            vocab = tok.get_vocab()
+            for candidate in (
+                "<|endoftext|>", "<|end_of_text|>", "</s>", "<eos>",
+                "<|im_end|>", "<｜end▁of▁sentence｜>",
+            ):
+                if candidate in vocab:
+                    tok.eos_token = candidate
+                    LOGGER.info("Inferred EOS token %r", candidate)
+                    break
+        if tok.eos_token_id is None:
+            raise ValueError(
+                f"Tokenizer {path} has no EOS token. Pass --eos-token TOKEN "
+                "(a token present in its vocabulary)."
+            )
+    elif fallback_gpt2:
+        LOGGER.warning("Tokenizer %s not found; falling back to GPT-2 (explicit only)", path)
+        tok = AutoTokenizer.from_pretrained("gpt2", use_fast=True)
+        tok.pad_token = tok.eos_token
+    else:
+        raise FileNotFoundError(
+            f"Tokenizer not found: {path}. Download the tokenizer.json used to "
+            "train the model; do not substitute a different tokenizer."
+        )
+    validate_tokenizer(tok)
+    return tok
+
+
+def encode_prompt(
+    messages: Sequence[dict[str, str]],
+    tokenizer: Any,
+    template: ChatTemplate = ChatTemplate(),
+) -> list[int]:
+    """Tokenize system/user turns and prior assistant turns, ending at the
+    assistant header.  This is the exact prefix used by ``encode_chat``."""
+    ids: list[int] = []
+    eos = int(tokenizer.eos_token_id)
+    for msg in messages:
+        role, content = msg["role"], str(msg["content"])
+        if role == "system":
+            ids += _encode(tokenizer, template.system_prefix + content + template.turn_sep)
+        elif role == "user":
+            ids += _encode(tokenizer, template.user_prefix + content + template.turn_sep)
+        elif role == "assistant":
+            ids += _encode(tokenizer, template.assistant_prefix + content)
+            ids.append(eos)
+        else:
+            raise ValueError(f"Unknown role: {role}")
+    ids += _encode(tokenizer, template.assistant_prefix)
+    return ids
+
+
+def encode_chat(
+    messages: Sequence[dict[str, str]],
+    tokenizer: Any,
+    template: ChatTemplate = ChatTemplate(),
+) -> tuple[list[int], list[int]]:
+    """Segment-wise SFT encoding with an exact assistant-token loss mask.
+
+    Returns ``(input_ids, loss_mask)`` where every assistant body token and
+    the terminal EOS are supervised.  Segment-wise tokenization avoids the
+    offset-mapping pitfall in the old code: special tokens have zero-width
+    offsets, so the EOS was never masked and the model never learned to stop.
+    """
+    ids: list[int] = []
+    mask: list[int] = []
+    eos = int(tokenizer.eos_token_id)
+
+    for msg in messages:
+        role, content = msg["role"], str(msg["content"])
+        if role == "system":
+            piece = _encode(tokenizer, template.system_prefix + content + template.turn_sep)
+            ids += piece
+            mask += [0] * len(piece)
+        elif role == "user":
+            piece = _encode(tokenizer, template.user_prefix + content + template.turn_sep)
+            ids += piece
+            mask += [0] * len(piece)
+        elif role == "assistant":
+            prefix = _encode(tokenizer, template.assistant_prefix)
+            body = _encode(tokenizer, content)
+            ids += prefix + body + [eos]
+            mask += [0] * len(prefix) + [1] * (len(body) + 1)
+        else:
+            raise ValueError(f"Unknown role: {role}")
+    return ids, mask
+
+
+def decode_tokens(tokenizer: Any, ids: Sequence[int]) -> str:
+    return clean_text(tokenizer.decode(list(ids), skip_special_tokens=True))
+
+
+# ---------------------------------------------------------------------------
+# Transformer primitives
+# ---------------------------------------------------------------------------
+
+try:
+    import inspect
+
+    _SDPA_SUPPORTS_GQA = "enable_gqa" in inspect.signature(
+        F.scaled_dot_product_attention
+    ).parameters
+except Exception:  # pragma: no cover
+    _SDPA_SUPPORTS_GQA = False
+
+
+def precompute_rope(
+    head_dim: int, max_seq_len: int, theta: float = 10000.0
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Precompute cos/sin tables for interleaved RoPE.
+
+    Frequencies are ``theta^{-2i/d}`` for ``i < d/2``.  The tables are kept in
+    float32 for numerical stability and cast per call.
+    """
+    if head_dim % 2 != 0:
+        raise ValueError("RoPE requires an even head_dim")
+    inv_freq = 1.0 / (theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim))
+    positions = torch.arange(max_seq_len, dtype=torch.float32)
+    angles = torch.outer(positions, inv_freq)  # [S, D/2]
+    return torch.cos(angles), torch.sin(angles)
+
+
+def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    """Rotate interleaved pairs of ``x`` of shape ``[B, L, H, D]``.
+
+    ``cos``/``sin`` are ``[B, L, D/2]`` or broadcastable ``[1, L, D/2]``.
+    The operation is orthogonal, so ``||apply_rope(x)||_2 == ||x||_2``.
+    """
+    xf = x.float()
+    x1, x2 = xf[..., 0::2], xf[..., 1::2]
+    c = cos[:, :, None, :].float()
+    s = sin[:, :, None, :].float()
+    out = torch.stack((x1 * c - x2 * s, x1 * s + x2 * c), dim=-1)
+    return out.flatten(-2).to(dtype=x.dtype)
+
+
+def repeat_kv(x: torch.Tensor, n_rep: int) -> torch.Tensor:
+    """Expand ``[B, H_kv, L, D]`` to ``[B, H_kv*n_rep, L, D]`` for MHA fallback."""
+    if n_rep == 1:
+        return x
+    b, h, l, d = x.shape
+    return x[:, :, None].expand(b, h, n_rep, l, d).reshape(b, h * n_rep, l, d)
+
+
+class RMSNorm(nn.Module):
+    """Root-mean-square normalization (Zhang & Sennrich, 2019).
+
+    Computed in float32 for stability, returned in the input dtype.  The old
+    implementation multiplied by a float32 gain after casting to fp16, which
+    silently promoted the residual stream to float32 and defeated autocast.
+    """
+
+    def __init__(self, d_model: int, eps: float = 1e-5):
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(d_model))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        xf = x.float()
+        normed = xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)
+        return (normed * self.weight.float()).to(dtype=x.dtype)
+
+
+class SwiGLU(nn.Module):
+    """SwiGLU feed-forward: ``W3(SiLU(W1 x) * W2 x)`` (Shazeer, 2020)."""
+
+    def __init__(self, d_model: int, d_ff: int):
+        super().__init__()
+        self.w1 = nn.Linear(d_model, d_ff, bias=False)  # gate
+        self.w2 = nn.Linear(d_model, d_ff, bias=False)  # up
+        self.w3 = nn.Linear(d_ff, d_model, bias=False)  # down
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.w3(F.silu(self.w1(x)) * self.w2(x))
+
+
+@dataclass
+class KVCache:
+    """Key/value cache keyed by an arbitrary hashable path.
+
+    A recursive model needs one cache per (outer step, inner step, layer);
+    a looped model per (pass, layer); a vanilla model per layer.  Storing the
+    post-RoPE keys is correct because each cached position keeps its absolute
+    rotation; the new query/key use the same absolute position ids.
+    """
+
+    store: dict[Any, tuple[torch.Tensor, torch.Tensor]] = field(default_factory=dict)
+
+    def get(self, key: Any) -> tuple[torch.Tensor, torch.Tensor] | None:
+        return self.store.get(key)
+
+    def set(self, key: Any, k: torch.Tensor, v: torch.Tensor) -> None:
+        self.store[key] = (k, v)
+
+    def clear(self) -> None:
+        self.store.clear()
+
+    def __len__(self) -> int:
+        return len(self.store)
+
+
+class Attention(nn.Module):
+    """Causal grouped-query attention with optional KV cache.
+
+    Shapes: input ``[B, L, D]``; queries ``[B, H, L, Dh]``; keys/values
+    ``[B, H_kv, L, Dh]``.  SDPA applies the ``1/sqrt(Dh)`` scale internally.
+    """
+
+    def __init__(self, cfg: ModelConfig):
+        super().__init__()
+        self.d_model = cfg.d_model
+        self.n_head = cfg.n_head
+        self.n_kv_head = cfg.n_kv_head
+        self.n_rep = self.n_head // self.n_kv_head
+        self.head_dim = cfg.head_dim
+        self.dropout = cfg.attention_dropout
+
+        self.q_proj = nn.Linear(cfg.d_model, self.n_head * self.head_dim, bias=False)
+        self.k_proj = nn.Linear(cfg.d_model, self.n_kv_head * self.head_dim, bias=False)
+        self.v_proj = nn.Linear(cfg.d_model, self.n_kv_head * self.head_dim, bias=False)
+        self.o_proj = nn.Linear(self.n_head * self.head_dim, cfg.d_model, bias=False)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        cache: KVCache | None = None,
+        cache_key: Any = None,
+        use_cache: bool = False,
+    ) -> torch.Tensor:
+        b, seq, _ = x.shape
+        q = self.q_proj(x).view(b, seq, self.n_head, self.head_dim)
+        k = self.k_proj(x).view(b, seq, self.n_kv_head, self.head_dim)
+        v = self.v_proj(x).view(b, seq, self.n_kv_head, self.head_dim)
+
+        q = apply_rope(q, cos, sin).transpose(1, 2)
+        k = apply_rope(k, cos, sin).transpose(1, 2)
+        v = v.transpose(1, 2)
+
+        past_len = 0
+        if use_cache and cache is not None:
+            past = cache.get(cache_key)
+            if past is not None:
+                past_k, past_v = past
+                past_len = past_k.shape[2]
+                k = torch.cat((past_k, k), dim=2)
+                v = torch.cat((past_v, v), dim=2)
+            cache.set(cache_key, k, v)
+
+        attn_mask = None
+        if attention_mask is not None:
+            key_valid = attention_mask[:, None, None, :].bool()
+            if seq > 1:
+                # Bottom-right aligned causal mask for prefill with/without cache.
+                causal = torch.ones(seq, past_len + seq, dtype=torch.bool, device=x.device)
+                causal = causal.tril(diagonal=past_len)
+                attn_mask = key_valid & causal[None, None, :, :]
+            else:
+                attn_mask = key_valid
+            is_causal = False
+        else:
+            if seq > 1 and past_len > 0:
+                raise ValueError("Chunked prefill with a cache requires attention_mask")
+            is_causal = seq > 1 and past_len == 0
+
+        if _SDPA_SUPPORTS_GQA and self.n_rep > 1:
+            out = F.scaled_dot_product_attention(
+                q, k, v, attn_mask=attn_mask, is_causal=is_causal,
+                dropout_p=self.dropout if self.training else 0.0, enable_gqa=True,
+            )
+        else:
+            k = repeat_kv(k, self.n_rep)
+            v = repeat_kv(v, self.n_rep)
+            out = F.scaled_dot_product_attention(
+                q, k, v, attn_mask=attn_mask, is_causal=is_causal,
+                dropout_p=self.dropout if self.training else 0.0,
+            )
+
+        out = out.transpose(1, 2).contiguous().view(b, seq, self.d_model)
+        return self.o_proj(out)
+
+
+class TransformerBlock(nn.Module):
+    """Pre-norm transformer block used by every architecture."""
+
+    def __init__(self, cfg: ModelConfig):
+        super().__init__()
+        self.attn = Attention(cfg)
+        self.ffn = SwiGLU(cfg.d_model, cfg.d_ff)
+        self.norm1 = RMSNorm(cfg.d_model)
+        self.norm2 = RMSNorm(cfg.d_model)
+        self.resid_dropout = nn.Dropout(cfg.dropout)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        cache: KVCache | None = None,
+        cache_key_prefix: Any = None,
+        layer_idx: int = 0,
+        use_cache: bool = False,
+    ) -> torch.Tensor:
+        key = (cache_key_prefix, layer_idx) if cache_key_prefix is not None else layer_idx
+        x = x + self.resid_dropout(
+            self.attn(self.norm1(x), cos, sin, attention_mask, cache, key, use_cache)
+        )
+        x = x + self.resid_dropout(self.ffn(self.norm2(x)))
+        return x
+
+
+@dataclass
+class ModelOutput:
+    logits: torch.Tensor
+    loss: torch.Tensor | None = None
+    diagnostics: dict[str, Any] = field(default_factory=dict)
+
+
+def masked_cross_entropy(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    loss_mask: torch.Tensor | None = None,
+    ignore_index: int = -100,
+    label_smoothing: float = 0.0,
+    z_loss: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Token-level CE with an exact mask, returning ``(sum, count, per_token)``.
+
+    ``loss_mask`` is multiplicative and should be 0 for prompt/padding tokens.
+    The count is clamped to 1 to avoid division by zero; callers still skip
+    fully masked batches.
+    """
+    vocab = logits.shape[-1]
+    per_token = F.cross_entropy(
+        logits.reshape(-1, vocab),
+        targets.reshape(-1),
+        ignore_index=ignore_index,
+        reduction="none",
+        label_smoothing=label_smoothing,
+    ).view_as(targets)
+    valid = (targets != ignore_index).to(per_token.dtype)
+    if loss_mask is not None:
+        valid = valid * loss_mask.to(per_token.dtype)
+    loss_sum = (per_token * valid).sum()
+    if z_loss > 0.0:
+        log_z = torch.logsumexp(logits.float(), dim=-1)
+        loss_sum = loss_sum + z_loss * ((log_z.pow(2) * valid).sum())
+    return loss_sum, valid.sum().clamp(min=1.0), per_token
+
+
+def deep_supervision_loss(
+    step_logits: Sequence[torch.Tensor],
+    targets: torch.Tensor,
+    loss_mask: torch.Tensor | None,
+    ignore_index: int,
+    mode: str = "uniform",
+    label_smoothing: float = 0.0,
+    z_loss: float = 0.0,
+    token_weights: Sequence[torch.Tensor] | None = None,
+    ponder: torch.Tensor | None = None,
+    mean_steps: float | None = None,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """Combine per-depth cross-entropies into one scalar objective.
+
+    * ``uniform``: mean of per-depth losses (deep supervision).
+    * ``last``: final-depth loss only (the standard looped-model objective).
+    * ``decay``: exponentially decaying weights favouring later depths.
+    * ``token_weights``: per-token ACT halting weights; overrides ``mode``.
+
+    Diagnostics always expose the unweighted per-depth losses and the
+    final-depth CE.  The final-depth CE is the quantity used for perplexity;
+    ``exp(mean over depths)`` is not a distribution's perplexity.
+    """
+    b, seq, vocab = step_logits[0].shape
+    valid = (targets != ignore_index).to(torch.float32)
+    if loss_mask is not None:
+        valid = valid * loss_mask.to(torch.float32)
+    n_valid = valid.sum().clamp(min=1.0)
+
+    ce_list: list[torch.Tensor] = []
+    for logits in step_logits:
+        ce = F.cross_entropy(
+            logits.reshape(-1, vocab),
+            targets.reshape(-1),
+            ignore_index=ignore_index,
+            reduction="none",
+            label_smoothing=label_smoothing,
+        ).view(b, seq)
+        if z_loss > 0.0:
+            log_z = torch.logsumexp(logits.float(), dim=-1)
+            ce = ce + z_loss * log_z.pow(2)
+        ce_list.append(ce)
+
+    step_losses = torch.stack([(ce * valid).sum() / n_valid for ce in ce_list])
+
+    if token_weights is not None:
+        cce = sum(
+            ((ce * w * valid).sum() for ce, w in zip(ce_list, token_weights)),
+            start=torch.zeros((), device=targets.device),
+        ) / n_valid
+        total = cce + (ponder if ponder is not None else 0.0)
+    else:
+        depth = len(step_logits)
+        if mode == "last":
+            weights = torch.zeros(depth, device=targets.device)
+            weights[-1] = 1.0
+        elif mode == "decay":
+            weights = torch.tensor(
+                [0.5 ** (depth - 1 - i) for i in range(depth)], device=targets.device
+            )
+            weights = weights / weights.sum()
+        else:
+            weights = torch.full((depth,), 1.0 / depth, device=targets.device)
+        cce = (weights * step_losses).sum()
+        total = cce
+
+    final_ce = ce_list[-1]
+    diagnostics = {
+        "cce": cce.detach(),
+        "final_cce": step_losses[-1].detach(),
+        "final_cce_sum": (final_ce * valid).sum().detach(),
+        "cce_sum": (cce * n_valid).detach(),
+        "n_valid": n_valid.detach(),
+        "step_losses": step_losses.detach(),
+        "mean_steps": float(mean_steps if mean_steps is not None else len(step_logits)),
+    }
+    return total, diagnostics
+
+
+def sample_next_token(
+    logits: torch.Tensor,
+    input_ids: torch.Tensor,
+    temperature: float = 1.0,
+    top_k: int | None = None,
+    top_p: float | None = None,
+    min_p: float | None = None,
+    repetition_penalty: float | None = None,
+) -> torch.Tensor:
+    """Sample one token per row with standard, documented filter order.
+
+    Repetition penalty (Keskar et al., 2019) is applied to *all* rows; the
+    old implementation only modified row 0.  Filters are applied in the order
+    repetition -> temperature -> top-k -> nucleus -> min-p.  A greedy path is
+    used when ``temperature <= 0``.  If filtering removes every token, the
+    unfiltered argmax is returned instead of producing NaNs.
+    """
+    raw = logits.float().clone()
+    bsz = raw.shape[0]
+
+    if repetition_penalty is not None and repetition_penalty > 1.0:
+        for i in range(bsz):
+            used = torch.unique(input_ids[i])
+            vals = raw[i, used]
+            raw[i, used] = torch.where(
+                vals < 0, vals * repetition_penalty, vals / repetition_penalty
+            )
+
+    if temperature <= 0.0:
+        return raw.argmax(dim=-1, keepdim=True)
+
+    raw = raw / temperature
+
+    if top_k is not None and top_k > 0:
+        k = min(int(top_k), raw.shape[-1])
+        threshold = torch.topk(raw, k, dim=-1).values[:, -1:]
+        raw = raw.masked_fill(raw < threshold, float("-inf"))
+
+    if top_p is not None and 0.0 < top_p < 1.0:
+        sorted_logits, sorted_idx = torch.sort(raw, dim=-1, descending=True)
+        probs = F.softmax(sorted_logits, dim=-1)
+        cumulative = probs.cumsum(dim=-1)
+        remove = cumulative > top_p
+        remove[..., 1:] = remove[..., :-1].clone()
+        remove[..., 0] = False
+        sorted_logits = sorted_logits.masked_fill(remove, float("-inf"))
+        raw = torch.full_like(raw, float("-inf")).scatter(1, sorted_idx, sorted_logits)
+
+    if min_p is not None and min_p > 0.0:
+        probs = F.softmax(raw, dim=-1)
+        threshold = probs.max(dim=-1, keepdim=True).values * min_p
+        raw = raw.masked_fill(probs < threshold, float("-inf"))
+
+    probs = F.softmax(raw, dim=-1)
+    if not torch.isfinite(probs).all() or probs.sum(dim=-1).min() <= 0:
+        return logits.float().argmax(dim=-1, keepdim=True)
+    return torch.multinomial(probs, num_samples=1)
+
+
+class BaseLM(nn.Module):
+    """Shared embedding, RoPE, output head, loss, and generation machinery."""
+
+    def __init__(self, cfg: ModelConfig, pad_token_id: int):
+        super().__init__()
+        self.config = cfg
+        self.pad_token_id = int(pad_token_id)
+        if not 0 <= self.pad_token_id < cfg.vocab_size:
+            raise ValueError("pad_token_id must be inside the vocabulary")
+
+        # Do not pass padding_idx here.  When the tokenizer has no pad token we
+        # reuse EOS as padding; zeroing that row would also freeze the EOS
+        # input/output embedding (tied weights), so the model could not learn
+        # to stop.  Padding is excluded by the attention and loss masks.
+        self.embed = nn.Embedding(cfg.vocab_size, cfg.d_model)
+        self.dropout = nn.Dropout(cfg.dropout)
+        cos, sin = precompute_rope(cfg.head_dim, cfg.max_seq_len, cfg.rope_theta)
+        self.register_buffer("rope_cos", cos, persistent=False)
+        self.register_buffer("rope_sin", sin, persistent=False)
+        self.norm_out = RMSNorm(cfg.d_model)
+        self.lm_head: nn.Linear | None = None
+        if not cfg.tie_embeddings:
+            self.lm_head = nn.Linear(cfg.d_model, cfg.vocab_size, bias=False)
+        self.gradient_checkpointing = cfg.gradient_checkpointing
+
+    def _cos_sin(
+        self, seq_len: int, position_ids: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if position_ids is None:
+            return self.rope_cos[:seq_len].unsqueeze(0), self.rope_sin[:seq_len].unsqueeze(0)
+        if int(position_ids.max()) >= self.config.max_seq_len:
+            raise ValueError("position_ids exceed max_seq_len")
+        return self.rope_cos[position_ids], self.rope_sin[position_ids]
+
+    def _logits(self, hidden: torch.Tensor) -> torch.Tensor:
+        if self.lm_head is None:
+            return F.linear(hidden, self.embed.weight)
+        return self.lm_head(hidden)
+
+    def _run_block(
+        self,
+        block: TransformerBlock,
+        x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        attention_mask: torch.Tensor | None,
+        cache: KVCache | None,
+        prefix: Any,
+        layer_idx: int,
+        use_cache: bool,
+    ) -> torch.Tensor:
+        if self.gradient_checkpointing and self.training and not use_cache:
+            def fn(inp: torch.Tensor) -> torch.Tensor:
+                return block(inp, cos, sin, attention_mask, None, prefix, layer_idx, False)
+
+            return activation_checkpoint(fn, x, use_reentrant=False)
+        return block(x, cos, sin, attention_mask, cache, prefix, layer_idx, use_cache)
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        targets: torch.Tensor | None = None,
+        loss_mask: torch.Tensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.Tensor | None = None,
+        use_cache: bool = False,
+        cache: KVCache | None = None,
+    ) -> ModelOutput:  # pragma: no cover - abstract
+        raise NotImplementedError
+
+    @torch.inference_mode()
+    def generate(
+        self,
+        input_ids: torch.Tensor,
+        max_new_tokens: int,
+        eos_id: int | None = None,
+        pad_id: int | None = None,
+        temperature: float = 1.0,
+        top_k: int | None = None,
+        top_p: float | None = None,
+        min_p: float | None = None,
+        repetition_penalty: float | None = None,
+        attention_mask: torch.Tensor | None = None,
+        num_return_sequences: int = 1,
+        use_cache: bool = True,
+    ) -> torch.Tensor:
+        """Autoregressive decoding with a per-step KV cache.
+
+        The prompt is prefilled once; each new token costs one pass through the
+        recurrence (or through the looped/vanilla stack).  Generation stops at
+        EOS for each row and at ``max_seq_len`` globally; it never crops the
+        context and restarts positions at zero (the old code did, which changes
+        RoPE's absolute positions).
+        """
+        was_training = self.training
+        self.eval()
+        try:
+            input_ids = input_ids.long()
+            if attention_mask is None:
+                attention_mask = torch.ones_like(input_ids)
+            else:
+                attention_mask = attention_mask.to(device=input_ids.device, dtype=torch.long)
+            if num_return_sequences > 1:
+                input_ids = input_ids.repeat_interleave(num_return_sequences, dim=0)
+                attention_mask = attention_mask.repeat_interleave(num_return_sequences, dim=0)
+
+            bsz, prompt_len = input_ids.shape
+            if prompt_len >= self.config.max_seq_len:
+                return input_ids
+            max_length = min(
+                self.config.max_seq_len, prompt_len + max(0, int(max_new_tokens))
+            )
+            pad_id = self.pad_token_id if pad_id is None else int(pad_id)
+
+            cache = KVCache() if use_cache else None
+            position_ids = (attention_mask.cumsum(dim=-1) - 1).clamp(min=0)
+
+            out = self(
+                input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                use_cache=use_cache,
+                cache=cache,
+            )
+            next_logits = out.logits[:, -1, :]
+            finished = torch.zeros(bsz, dtype=torch.bool, device=input_ids.device)
+
+            for _ in range(max_length - prompt_len):
+                sampled = sample_next_token(
+                    next_logits, input_ids, temperature, top_k, top_p, min_p,
+                    repetition_penalty,
+                )
+                # Rows that already emitted EOS receive padding, not new
+                # samples; the EOS itself is appended exactly once below.
+                if finished.any():
+                    sampled = torch.where(
+                        finished[:, None],
+                        torch.full_like(sampled, pad_id),
+                        sampled,
+                    )
+                input_ids = torch.cat((input_ids, sampled), dim=1)
+                attention_mask = torch.cat(
+                    (attention_mask, torch.ones_like(sampled)), dim=1
+                )
+                if eos_id is not None:
+                    finished = finished | (sampled.squeeze(-1) == int(eos_id))
+                if finished.all() or input_ids.shape[1] >= max_length:
+                    break
+
+                if use_cache:
+                    position_ids = (attention_mask.cumsum(dim=-1) - 1).clamp(min=0)[:, -1:]
+                    step_input = input_ids[:, -1:]
+                else:
+                    # Without a cache, re-feed the whole prefix; feeding only
+                    # the last token would make it attend to itself alone.
+                    position_ids = (attention_mask.cumsum(dim=-1) - 1).clamp(min=0)
+                    step_input = input_ids
+                out = self(
+                    step_input,
+                    attention_mask=attention_mask,
+                    position_ids=position_ids,
+                    use_cache=use_cache,
+                    cache=cache,
+                )
+                next_logits = out.logits[:, -1, :]
+            return input_ids
+        finally:
+            self.train(was_training)
+
+
+class VanillaLM(BaseLM):
+    """Standard decoder: ``n_layer`` independently parameterized blocks."""
+
+    def __init__(self, cfg: ModelConfig, pad_token_id: int):
+        super().__init__(cfg, pad_token_id)
+        self.blocks = nn.ModuleList([TransformerBlock(cfg) for _ in range(cfg.n_layer)])
+
+    def forward(self, input_ids, targets=None, loss_mask=None, attention_mask=None,
+                position_ids=None, use_cache=False, cache=None) -> ModelOutput:
+        hidden = self.dropout(self.embed(input_ids))
+        cos, sin = self._cos_sin(input_ids.shape[1], position_ids)
+        for idx, block in enumerate(self.blocks):
+            hidden = self._run_block(
+                block, hidden, cos, sin, attention_mask, cache, "vanilla", idx, use_cache
+            )
+        logits = self._logits(self.norm_out(hidden))
+        if targets is None:
+            return ModelOutput(logits=logits, loss=None, diagnostics={})
+        loss, diag = deep_supervision_loss(
+            [logits], targets, loss_mask, -100,
+            mode="last", label_smoothing=self.config.label_smoothing,
+            z_loss=self.config.z_loss,
+        )
+        return ModelOutput(logits=logits, loss=loss, diagnostics=diag)
+
+
+class SimpleLoopedLM(BaseLM):
+    """``n_layer`` unique blocks applied ``n_passes`` times (weight sharing)."""
+
+    def __init__(self, cfg: ModelConfig, pad_token_id: int):
+        super().__init__(cfg, pad_token_id)
+        self.blocks = nn.ModuleList([TransformerBlock(cfg) for _ in range(cfg.n_layer)])
+
+    def forward(self, input_ids, targets=None, loss_mask=None, attention_mask=None,
+                position_ids=None, use_cache=False, cache=None) -> ModelOutput:
+        hidden = self.dropout(self.embed(input_ids))
+        cos, sin = self._cos_sin(input_ids.shape[1], position_ids)
+        for p in range(self.config.n_passes):
+            for idx, block in enumerate(self.blocks):
+                hidden = self._run_block(
+                    block, hidden, cos, sin, attention_mask, cache,
+                    ("pass", p), idx, use_cache,
+                )
+        logits = self._logits(self.norm_out(hidden))
+        if targets is None:
+            return ModelOutput(logits=logits, loss=None, diagnostics={})
+        loss, diag = deep_supervision_loss(
+            [logits], targets, loss_mask, -100,
+            mode="last", label_smoothing=self.config.label_smoothing,
+            z_loss=self.config.z_loss,
+        )
+        return ModelOutput(logits=logits, loss=loss, diagnostics=diag)
+
+
+class RecursiveLM(BaseLM):
+    """Two-timescale coupled recurrence with shared blocks.
+
+    For each outer step ``t``: update ``z`` exactly ``max_z_steps`` times with
+    injection ``y + x``, then update ``y`` once with injection ``z``.  All
+    updates reuse the same ``n_layer`` blocks.  The model is finite-depth and
+    does not solve a fixed point; see the module docstring.
+    """
+
+    def __init__(self, cfg: ModelConfig, pad_token_id: int):
+        super().__init__(cfg, pad_token_id)
+        self.blocks = nn.ModuleList([TransformerBlock(cfg) for _ in range(cfg.n_layer)])
+        self.halt_head: nn.Linear | None = None
+        if cfg.use_act:
+            self.halt_head = nn.Linear(cfg.d_model, 1, bias=True)
+
+    # NOTE: do not name this ``_apply``: nn.Module._apply is the hook used by
+    # .to(), .cuda(), .float(), and .half().  Shadowing it breaks device moves
+    # with a confusing TypeError.
+    def _apply_blocks(
+        self, hidden: torch.Tensor, injection: torch.Tensor, cos: torch.Tensor,
+        sin: torch.Tensor, attention_mask: torch.Tensor | None,
+        cache: KVCache | None, prefix: Any, use_cache: bool,
+    ) -> torch.Tensor:
+        hidden = hidden + injection
+        for idx, block in enumerate(self.blocks):
+            hidden = self._run_block(
+                block, hidden, cos, sin, attention_mask, cache, prefix, idx, use_cache
+            )
+        return hidden
+
+    def forward(self, input_ids, targets=None, loss_mask=None, attention_mask=None,
+                position_ids=None, use_cache=False, cache=None) -> ModelOutput:
+        cfg = self.config
+        hidden = self.dropout(self.embed(input_ids))
+        cos, sin = self._cos_sin(input_ids.shape[1], position_ids)
+        y = torch.zeros_like(hidden)
+        z = torch.zeros_like(hidden)
+
+        step_logits: list[torch.Tensor] = []
+        act_weights: list[torch.Tensor] = []
+        cumulative = torch.zeros(input_ids.shape, device=input_ids.device, dtype=torch.float32)
+        ponder: torch.Tensor | None = None
+        expected_depth = 0.0
+
+        if cfg.use_act and targets is not None:
+            valid = (targets != -100).to(torch.float32)
+            if loss_mask is not None:
+                valid = valid * loss_mask.to(torch.float32)
+            ponder = torch.zeros((), device=input_ids.device)
+
+        for step in range(cfg.max_y_steps):
+            # Truncated BPTT: each outer step is independent in the backward
+            # graph, but all forward states still propagate.  This is a
+            # memory/compute trade-off, not a different forward function.
+            if cfg.truncate_recurrence and self.training and step > 0:
+                y = y.detach()
+                z = z.detach()
+
+            for inner in range(cfg.max_z_steps):
+                z = self._apply_blocks(
+                    z, y + hidden, cos, sin, attention_mask, cache,
+                    ("y", step, "z", inner), use_cache,
+                )
+            y = self._apply_blocks(
+                y, z, cos, sin, attention_mask, cache,
+                ("y", step, "z", cfg.max_z_steps), use_cache,
+            )
+
+            # Training needs every depth for deep supervision; ACT inference
+            # needs them for the halting mixture.  Plain inference only needs
+            # the final depth, so avoid materializing T large logit tensors.
+            normed = self.norm_out(y)
+            if targets is not None or cfg.use_act:
+                step_logits.append(self._logits(normed))
+
+            if self.halt_head is not None:
+                p = torch.sigmoid(self.halt_head(normed).squeeze(-1))
+                remain = (1.0 - cumulative).clamp(min=0.0)
+                w = remain if step == cfg.max_y_steps - 1 else torch.minimum(p, remain)
+                cumulative = cumulative + w
+                act_weights.append(w)
+                if targets is not None:
+                    expected_depth += float(
+                        (((step + 1) * w * valid).sum() / valid.sum().clamp(min=1.0)).item()
+                    )
+                    if step < cfg.max_y_steps - 1:
+                        ponder = ponder + (p * valid).sum() / valid.sum().clamp(min=1.0)
+
+        if targets is None:
+            if cfg.use_act and act_weights:
+                # ACT defines a distribution over halting steps.  Mix the
+                # per-step *probabilities*, not logits: a weighted sum of
+                # logits is not the distribution implied by those weights.
+                stacked_logits = torch.stack(step_logits, dim=0).float()
+                stacked_probs = torch.softmax(stacked_logits, dim=-1)
+                weights = torch.stack(act_weights, dim=0).unsqueeze(-1)
+                mixed = (weights * stacked_probs).sum(dim=0)
+                logits = torch.log(mixed.clamp_min(1e-12)).to(step_logits[-1].dtype)
+            else:
+                logits = self._logits(self.norm_out(y))
+            return ModelOutput(logits=logits, loss=None, diagnostics={})
+
+        token_weights = act_weights if cfg.use_act else None
+        ponder_scaled = cfg.act_tau * ponder if ponder is not None else None
+        loss, diag = deep_supervision_loss(
+            step_logits, targets, loss_mask, -100,
+            mode=cfg.deep_supervision,
+            label_smoothing=cfg.label_smoothing,
+            z_loss=cfg.z_loss,
+            token_weights=token_weights,
+            ponder=ponder_scaled,
+            mean_steps=(expected_depth if cfg.use_act else cfg.max_y_steps),
+        )
+        diag["ponder"] = float(ponder_scaled.item()) if ponder_scaled is not None else 0.0
+        return ModelOutput(logits=step_logits[-1], loss=loss, diagnostics=diag)
+
+
+def init_model_weights(model: BaseLM, cfg: ModelConfig) -> None:
+    """GPT-2-style normal init with residual-output scaling.
+
+    The old global initializer overwrote the halting head's deliberately
+    negative bias with zeros.  Here the halting head is initialized *after*
+    the generic pass, and residual projections are scaled by
+    ``1/sqrt(2 * n_layer)`` to keep the residual stream variance stable.
+    """
+    scale = cfg.residual_init_scale or (1.0 / math.sqrt(2.0 * max(1, cfg.n_layer)))
+    for name, module in model.named_modules():
+        if isinstance(module, nn.Linear):
+            nn.init.normal_(module.weight, mean=0.0, std=0.02)
+            if module.bias is not None:
+                nn.init.zeros_(module.bias)
+            if name.endswith("o_proj") or name.endswith("w3"):
+                with torch.no_grad():
+                    module.weight.mul_(scale)
+        elif isinstance(module, nn.Embedding):
+            nn.init.normal_(module.weight, mean=0.0, std=0.02)
+            if module.padding_idx is not None:
+                with torch.no_grad():
+                    module.weight[module.padding_idx].zero_()
+        elif isinstance(module, RMSNorm):
+            nn.init.ones_(module.weight)
+
+    halt_head = getattr(model, "halt_head", None)
+    if halt_head is not None:
+        nn.init.zeros_(halt_head.weight)
+        nn.init.constant_(halt_head.bias, -1.0)
+
+
+def build_model(cfg: ModelConfig, pad_token_id: int) -> BaseLM:
+    """Construct and initialize one of the three architectures."""
+    if cfg.arch == "vanilla":
+        model: BaseLM = VanillaLM(cfg, pad_token_id)
+    elif cfg.arch == "simplelooped":
+        model = SimpleLoopedLM(cfg, pad_token_id)
+    elif cfg.arch == "recursive":
+        model = RecursiveLM(cfg, pad_token_id)
+    else:  # pragma: no cover - Literal already constrains this
+        raise ValueError(f"Unknown architecture: {cfg.arch}")
+    init_model_weights(model, cfg)
+    total, trainable = count_parameters(model)
+    LOGGER.info(
+        "Built %s: %s parameters (%s trainable), %d block applications/token",
+        cfg.arch, fmt_int(total), fmt_int(trainable), cfg.block_applications,
+    )
+    return model
+
+
+# ---------------------------------------------------------------------------
+# Data sources and streaming pipeline
+# ---------------------------------------------------------------------------
+
+ChatMessages = list[dict[str, str]]
+SourceFactory = Callable[..., Iterator[Any]]
+
+
+@dataclass(frozen=True)
+class DatasetSpec:
+    """A named, weighted source of text or chat messages.
+
+    ``factory(split, revision, shard_id, num_shards, seed)`` must return an
+    iterator.  Hugging Face streaming datasets are sharded with ``.shard`` so
+    that DataLoader workers and DDP ranks see disjoint examples.  The old code
+    replicated the entire stream in every worker, silently duplicating data.
+    """
+
+    name: str
+    factory: SourceFactory
+    weight: float
+    kind: Literal["text", "chat"]
+    revision: str | None = None
+
+
+def _shard(stream: Iterable[Any], shard_id: int, num_shards: int) -> Iterable[Any]:
+    """Shard an IterableDataset via the HF API, or round-robin otherwise."""
+    if num_shards <= 1:
+        return stream
+    if hasattr(stream, "shard"):
+        return stream.shard(num_shards=num_shards, index=shard_id)
+    return (x for i, x in enumerate(stream) if i % num_shards == shard_id)
+
+
+def hf_text_factory(
+    path: str, name: str | None, text_key: str, min_chars: int = 1
+) -> SourceFactory:
+    def factory(split: str = "train", revision: str | None = None,
+                shard_id: int = 0, num_shards: int = 1, seed: int = 0) -> Iterator[str]:
+        from datasets import load_dataset
+
+        ds = load_dataset(path, name, split=split, streaming=True, revision=revision)
+        ds = _shard(ds, shard_id, num_shards)
+        for row in ds:
+            text = row.get(text_key)
+            if isinstance(text, str) and len(text.strip()) >= min_chars:
+                yield text
+
+    return factory
+
+
+def hf_chat_factory(path: str, name: str | None, converter: Callable[[dict], ChatMessages | None]) -> SourceFactory:
+    def factory(split: str = "train", revision: str | None = None,
+                shard_id: int = 0, num_shards: int = 1, seed: int = 0) -> Iterator[ChatMessages]:
+        from datasets import load_dataset
+
+        ds = load_dataset(path, name, split=split, streaming=True, revision=revision)
+        ds = _shard(ds, shard_id, num_shards)
+        for row in ds:
+            messages = converter(row)
+            if messages:
+                yield messages
+
+    return factory
+
+
+# ---- Chat converters (all assistant bodies begin with a think block) ----
+
+# The original tokenizer was trained with this boundary token.  Keeping it
+# avoids a train/eval distribution shift; parsers also accept the plain
+# ``</think>`` form for checkpoints or tokenizers that use it.
+THINK_START = "<think>"
+THINK_END = "<｜end▁of▁thinking｜>"
+
+
+def _think(reasoning: str, answer: str) -> str:
+    return f"{THINK_START}\n{reasoning.strip()}\n{THINK_END}\n{answer.strip()}"
+
+
+def gsm8k_messages(row: dict) -> ChatMessages | None:
+    raw = str(row.get("answer", ""))
+    if "####" not in raw:
+        return None
+    reasoning, final = raw.split("####", 1)
+    reasoning = re.sub(r"<<.*?>>", "", reasoning).strip()
+    return [
+        {"role": "user", "content": str(row["question"]).strip()},
+        {"role": "assistant", "content": _think(reasoning, f"The final answer is \\boxed{{{final.strip()}}}")},
+    ]
+
+
+def orca_math_messages(row: dict) -> ChatMessages | None:
+    answer = str(row.get("answer", "")).strip()
+    question = str(row.get("question", "")).strip()
+    if not answer or not question:
+        return None
+    parts = answer.split(". ")
+    if len(parts) > 1:
+        reasoning, final = ". ".join(parts[:-1]) + ".", parts[-1]
+    else:
+        reasoning, final = answer, answer
+    return [
+        {"role": "user", "content": question},
+        {"role": "assistant", "content": _think(reasoning, f"The final answer is \\boxed{{{final}}}")},
+    ]
+
+
+def ruletaker_messages(row: dict) -> ChatMessages | None:
+    context = str(row.get("context", "")).strip()
+    statement = str(row.get("question", "")).strip()
+    label = str(row.get("label", "")).lower()
+    if not context or not statement:
+        return None
+    answer = "True" if label in {"entailment", "true"} else "False"
+    return [
+        {"role": "user", "content": f"Context: {context}\n\nStatement: {statement}\n\n"
+                                    "Based on the context, is the statement True or False?"},
+        {"role": "assistant", "content": _think(
+            f"Evaluate whether the statement '{statement}' follows from the context.", answer)},
+    ]
+
+
+def copa_messages(row: dict) -> ChatMessages | None:
+    premise = str(row.get("premise", "")).strip()
+    q_type = str(row.get("question", "")).strip()
+    c1, c2 = str(row.get("choice1", "")).strip(), str(row.get("choice2", "")).strip()
+    label = int(row.get("label", 0))
+    if not premise or not c1 or not c2:
+        return None
+    q_text = "What was the cause?" if q_type == "cause" else "What was the effect?"
+    correct = c1 if label == 0 else c2
+    return [
+        {"role": "user", "content": f"premise: {premise}\n\n{q_text}\noption 0: {c1}\n"
+                                    f"option 1: {c2}\n\nselect the correct option (0 or 1)."},
+        {"role": "assistant", "content": _think(
+            f"The premise is '{premise}'. Compare both options to the requested {q_type}.",
+            f"Option {label}: {correct}")},
+    ]
+
+
+def boolq_messages(row: dict) -> ChatMessages | None:
+    passage = str(row.get("passage", "")).strip()
+    question = str(row.get("question", "")).strip()
+    if not passage or not question:
+        return None
+    answer = "Yes" if bool(row.get("answer", False)) else "No"
+    return [
+        {"role": "user", "content": f"Passage: {passage}\n\nQuestion: {question}\n\nAnswer Yes or No."},
+        {"role": "assistant", "content": _think(
+            f"Scan the passage for evidence about: '{question}'.", answer)},
+    ]
+
+
+def magicoder_messages(row: dict) -> ChatMessages | None:
+    instruction = str(row.get("instruction", "")).strip()
+    response = str(row.get("response", "")).strip()
+    if not instruction or not response:
+        return None
+    lang_match = re.search(r"```(\w+)", response)
+    lang = lang_match.group(1) if lang_match else "program"
+    return [
+        {"role": "user", "content": instruction},
+        {"role": "assistant", "content": _think(
+            f"Plan the {lang} implementation and its explanation.", response)},
+    ]
+
+
+def openhermes_messages(row: dict) -> ChatMessages | None:
+    messages: ChatMessages = []
+    for turn in row.get("conversations", []):
+        role = "user" if turn.get("from") == "human" else "assistant"
+        value = str(turn.get("value", "")).strip()
+        if value:
+            messages.append({"role": role, "content": value})
+    return messages or None
+
+
+def smoltalk_messages(row: dict) -> ChatMessages | None:
+    messages = row.get("messages")
+    if not isinstance(messages, list) or not messages:
+        return None
+    return [{"role": str(m.get("role", "user")), "content": str(m.get("content", ""))}
+            for m in messages if str(m.get("content", "")).strip()]
+
+
+# ---- Text converters ----
+
+def orca_math_text(row: dict) -> str:
+    q, a = str(row.get("question", "")).strip(), str(row.get("answer", "")).strip()
+    return f"Question: {q}\nAnswer: {a}" if q and a else ""
+
+
+def magicoder_text(row: dict) -> str:
+    i, r = str(row.get("instruction", "")).strip(), str(row.get("response", "")).strip()
+    return f"Instruction: {i}\n\nResponse: {r}" if i and r else ""
+
+
+def _text_converter_factory(path: str, name: str | None, converter: Callable[[dict], str]) -> SourceFactory:
+    def factory(split: str = "train", revision: str | None = None,
+                shard_id: int = 0, num_shards: int = 1, seed: int = 0) -> Iterator[str]:
+        from datasets import load_dataset
+
+        ds = load_dataset(path, name, split=split, streaming=True, revision=revision)
+        ds = _shard(ds, shard_id, num_shards)
+        for row in ds:
+            text = converter(row)
+            if text:
+                yield text
+
+    return factory
+
+
+# Weighted pretraining mixture.  Weights are token-approximate because each
+# packed chunk has the same length; they sum to 1 and are asserted below.
+PRETRAIN_SPECS: list[DatasetSpec] = [
+    DatasetSpec("smollm-cosmopedia", hf_text_factory("HuggingFaceTB/smollm-corpus", "cosmopedia-v2", "text"), 0.25, "text"),
+    DatasetSpec("orca-math", _text_converter_factory("microsoft/orca-math-word-problems-200k", None, orca_math_text), 0.15, "text"),
+    # The original TinyCodes/TinyTextbooks repositories are no longer publicly
+    # available (HTTP 401).  These public replacements preserve code and math
+    # coverage without requiring credentials.
+    DatasetSpec("codeparrot-clean", hf_text_factory("codeparrot/codeparrot-clean", None, "content"), 0.05, "text"),
+    DatasetSpec("magicoder", _text_converter_factory("ise-uiuc/Magicoder-Evol-Instruct-110K", None, magicoder_text), 0.15, "text"),
+    DatasetSpec("tiny-stories", hf_text_factory("roneneldan/TinyStories", None, "text"), 0.05, "text"),
+    DatasetSpec("fineweb-edu", hf_text_factory("HuggingFaceFW/fineweb-edu", None, "text"), 0.15, "text"),
+    DatasetSpec("finemath-3plus", hf_text_factory("HuggingFaceTB/finemath", "finemath-3plus", "text"), 0.05, "text"),
+    DatasetSpec("open-web-math", hf_text_factory("open-web-math/open-web-math", None, "text"), 0.15, "text"),
+]
+
+SFT_SPECS: list[DatasetSpec] = [
+    DatasetSpec("gsm8k", hf_chat_factory("openai/gsm8k", "main", gsm8k_messages), 0.25, "chat"),
+    DatasetSpec("orca-math-sft", hf_chat_factory("microsoft/orca-math-word-problems-200k", None, orca_math_messages), 0.15, "chat"),
+    DatasetSpec("ruletaker", hf_chat_factory("tasksource/ruletaker", None, ruletaker_messages), 0.15, "chat"),
+    DatasetSpec("copa", hf_chat_factory("aps/super_glue", "copa", copa_messages), 0.10, "chat"),
+    DatasetSpec("boolq", hf_chat_factory("google/boolq", None, boolq_messages), 0.05, "chat"),
+    DatasetSpec("magicoder-sft", hf_chat_factory("ise-uiuc/Magicoder-Evol-Instruct-110K", None, magicoder_messages), 0.20, "chat"),
+    DatasetSpec("openhermes", hf_chat_factory("teknium/OpenHermes-2.5", None, openhermes_messages), 0.10, "chat"),
+]
+
+
+def _validate_weights(specs: Sequence[DatasetSpec], label: str) -> None:
+    if not specs:
+        raise ValueError(f"{label} must contain at least one source")
+    total = sum(s.weight for s in specs)
+    if not math.isclose(total, 1.0, rel_tol=1e-6, abs_tol=1e-6):
+        raise ValueError(f"{label} weights must sum to 1.0, got {total}")
+
+
+_validate_weights(PRETRAIN_SPECS, "PRETRAIN_SPECS")
+_validate_weights(SFT_SPECS, "SFT_SPECS")
+
+
+def _stable_bucket(name: str, index: int, permille: int = 1000) -> int:
+    return zlib.crc32(f"{name}:{index}".encode("utf-8")) % permille
+
+
+def _filtered_source(
+    spec: DatasetSpec, split: str, revision: str | None, shard_id: int,
+    num_shards: int, seed: int, holdout: bool, holdout_permille: int,
+) -> Iterator[Any]:
+    """Deterministic document-level train/validation split by stable hash."""
+    stream = spec.factory(
+        split=split, revision=revision or spec.revision,
+        shard_id=shard_id, num_shards=num_shards, seed=seed,
+    )
+    for index, item in enumerate(stream):
+        bucket = _stable_bucket(spec.name, index, 1000)
+        if (bucket < holdout_permille) == holdout:
+            yield item
+
+
+class PackedTokenStream:
+    """Tokenize text incrementally and emit fixed-length next-token chunks.
+
+    Documents are concatenated with EOS; a batch tokenizer call amortizes
+    Python overhead.  The buffer is a deque, so draining is O(chunk), not the
+    O(n^2) list slicing in the original.
+    """
+
+    def __init__(
+        self, source: Iterable[str], tokenizer: Any, chunk_size: int,
+        tokenizer_batch_size: int = 64, max_doc_tokens: int = 8192,
+    ):
+        self.source = source
+        self.tokenizer = tokenizer
+        self.chunk_size = chunk_size
+        self.batch_size = tokenizer_batch_size
+        self.max_doc_tokens = max_doc_tokens
+        self.eos_id = int(tokenizer.eos_token_id)
+
+    def __iter__(self) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
+        buffer: deque[int] = deque()
+        need = self.chunk_size + 1
+        pending: list[str] = []
+
+        def drain() -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
+            while len(buffer) >= need:
+                chunk = [buffer.popleft() for _ in range(need)]
+                yield (
+                    torch.tensor(chunk[:-1], dtype=torch.long),
+                    torch.tensor(chunk[1:], dtype=torch.long),
+                )
+
+        def flush_pending() -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
+            if not pending:
+                return
+            enc = self.tokenizer(
+                pending, add_special_tokens=False, return_attention_mask=False,
+                truncation=True, max_length=self.max_doc_tokens,
+            )["input_ids"]
+            for ids in enc:
+                if ids:
+                    buffer.extend(ids)
+                    buffer.append(self.eos_id)
+            pending.clear()
+            yield from drain()
+
+        for text in self.source:
+            pending.append(text)
+            if len(pending) >= self.batch_size:
+                yield from flush_pending()
+        yield from flush_pending()
+
+
+class TokenMixture(IterableDataset):
+    """Weighted, packed token stream with a shuffle buffer and holdout split."""
+
+    def __init__(
+        self, specs: Sequence[DatasetSpec], tokenizer: Any, seq_len: int,
+        shuffle_buffer: int, seed: int, split: str = "train",
+        holdout: bool = False, holdout_permille: int = 10,
+        rank: int = 0, world_size: int = 1, tokenizer_batch_size: int = 64,
+    ):
+        super().__init__()
+        self.specs = list(specs)
+        self.tokenizer = tokenizer
+        self.seq_len = seq_len
+        self.shuffle_buffer = shuffle_buffer
+        self.seed = seed
+        self.tokenizer_batch_size = int(tokenizer_batch_size)
+        self.split = split
+        self.holdout = holdout
+        self.holdout_permille = holdout_permille
+        self.rank = rank
+        self.world_size = world_size
+        self.weights = [s.weight for s in self.specs]
+
+    def _streams(self) -> list[Iterator[tuple[torch.Tensor, torch.Tensor]]]:
+        info = get_worker_info()
+        worker_id = info.id if info is not None else 0
+        num_workers = info.num_workers if info is not None else 1
+        shard_id = self.rank * num_workers + worker_id
+        num_shards = self.world_size * num_workers
+        streams = []
+        for spec in self.specs:
+            source = _filtered_source(
+                spec, self.split, spec.revision, shard_id, num_shards,
+                self.seed, self.holdout, self.holdout_permille,
+            )
+            streams.append(iter(PackedTokenStream(
+                source, self.tokenizer, self.seq_len,
+                tokenizer_batch_size=self.tokenizer_batch_size,
+            )))
+        return streams
+
+    def __iter__(self) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
+        streams = self._streams()
+        rng = random.Random(self.seed + self.rank * 1009 + (get_worker_info().id if get_worker_info() else 0))
+
+        def pull() -> tuple[torch.Tensor, torch.Tensor]:
+            for _ in range(8):
+                idx = rng.choices(range(len(streams)), weights=self.weights, k=1)[0]
+                try:
+                    return next(streams[idx])
+                except StopIteration:
+                    # Restart the exhausted source.  Streaming datasets are
+                    # finite; restarting preserves the mixture indefinitely.
+                    spec = self.specs[idx]
+                    info = get_worker_info()
+                    worker_id = info.id if info is not None else 0
+                    num_workers = info.num_workers if info is not None else 1
+                    shard_id = self.rank * num_workers + worker_id
+                    num_shards = self.world_size * num_workers
+                    source = _filtered_source(
+                        spec, self.split, spec.revision, shard_id, num_shards,
+                        self.seed, self.holdout, self.holdout_permille,
+                    )
+                    streams[idx] = iter(PackedTokenStream(
+                        source, self.tokenizer, self.seq_len,
+                        tokenizer_batch_size=self.tokenizer_batch_size,
+                    ))
+            raise RuntimeError("All data sources are exhausted; check network/dataset access")
+
+        buffer = [pull() for _ in range(self.shuffle_buffer)]
+        while True:
+            idx = rng.randrange(len(buffer))
+            item = buffer[idx]
+            buffer[idx] = pull()
+            yield item
+
+
+class ChatSFTMixture(IterableDataset):
+    """Weighted conversational SFT stream with exact assistant masks.
+
+    Each example is padded by the collator to a fixed ``seq_len``; packing is
+    deliberately *not* used because cross-conversation attention would leak
+    tokens between unrelated users.  If throughput matters more than strict
+    isolation, implement document-block masks before enabling packing.
+    """
+
+    def __init__(
+        self, specs: Sequence[DatasetSpec], tokenizer: Any, seq_len: int,
+        shuffle_buffer: int, seed: int, template: ChatTemplate = ChatTemplate(),
+        split: str = "train", holdout: bool = False, holdout_permille: int = 10,
+        rank: int = 0, world_size: int = 1,
+    ):
+        super().__init__()
+        self.specs = list(specs)
+        self.tokenizer = tokenizer
+        self.seq_len = seq_len
+        self.shuffle_buffer = shuffle_buffer
+        self.seed = seed
+        self.template = template
+        self.split = split
+        self.holdout = holdout
+        self.holdout_permille = holdout_permille
+        self.rank = rank
+        self.world_size = world_size
+        self.weights = [s.weight for s in self.specs]
+
+    def _iter_source(self, spec: DatasetSpec, shard_id: int, num_shards: int) -> Iterator[ChatMessages]:
+        yield from _filtered_source(
+            spec, self.split, spec.revision, shard_id, num_shards,
+            self.seed, self.holdout, self.holdout_permille,
+        )
+
+    def __iter__(self) -> Iterator[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+        info = get_worker_info()
+        worker_id = info.id if info is not None else 0
+        num_workers = info.num_workers if info is not None else 1
+        shard_id = self.rank * num_workers + worker_id
+        num_shards = self.world_size * num_workers
+        streams = [iter(self._iter_source(s, shard_id, num_shards)) for s in self.specs]
+        rng = random.Random(self.seed + self.rank * 1009 + worker_id)
+
+        def pull() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            for _ in range(64):
+                idx = rng.choices(range(len(streams)), weights=self.weights, k=1)[0]
+                try:
+                    messages = next(streams[idx])
+                except StopIteration:
+                    streams[idx] = iter(self._iter_source(self.specs[idx], shard_id, num_shards))
+                    continue
+                try:
+                    ids, mask = encode_chat(messages, self.tokenizer, self.template)
+                except Exception as exc:
+                    LOGGER.warning("Skipping malformed chat example from %s: %s", self.specs[idx].name, exc)
+                    continue
+                if len(ids) < 3 or len(ids) > self.seq_len + 1:
+                    continue
+                if sum(mask[1:]) == 0:
+                    continue
+                return (
+                    torch.tensor(ids[:-1], dtype=torch.long),
+                    torch.tensor(ids[1:], dtype=torch.long),
+                    torch.tensor(mask[1:], dtype=torch.float32),
+                )
+            raise RuntimeError("Could not obtain a valid SFT example; check the source schema")
+
+        buffer = [pull() for _ in range(self.shuffle_buffer)]
+        while True:
+            idx = rng.randrange(len(buffer))
+            item = buffer[idx]
+            buffer[idx] = pull()
+            yield item
+
+
+def collate_pretrain(batch: Sequence[tuple[torch.Tensor, torch.Tensor]]):
+    inputs = torch.stack([b[0] for b in batch])
+    targets = torch.stack([b[1] for b in batch])
+    # No mask: all packed positions are valid, so Attention can use SDPA's
+    # fast is_causal path instead of materializing a boolean causal mask.
+    return {"input_ids": inputs, "targets": targets}
+
+
+def collate_sft(batch: Sequence[tuple[torch.Tensor, torch.Tensor, torch.Tensor]], seq_len: int, pad_id: int):
+    bsz = len(batch)
+    inputs = torch.full((bsz, seq_len), pad_id, dtype=torch.long)
+    # Cross-entropy ignore index; padding is additionally masked by loss_mask.
+    targets = torch.full((bsz, seq_len), -100, dtype=torch.long)
+    loss_mask = torch.zeros((bsz, seq_len), dtype=torch.float32)
+    attention = torch.zeros((bsz, seq_len), dtype=torch.long)
+    for i, (x, y, m) in enumerate(batch):
+        n = min(len(x), seq_len)
+        inputs[i, :n] = x[:n]
+        targets[i, :n] = y[:n]
+        loss_mask[i, :n] = m[:n]
+        attention[i, :n] = 1
+    return {
+        "input_ids": inputs, "targets": targets,
+        "loss_mask": loss_mask, "attention_mask": attention,
+    }
+
+
+def _worker_init(worker_id: int, seed: int) -> None:
+    seed = seed + worker_id
+    random.seed(seed)
+    np.random.seed(seed % (2**32 - 1))
+    torch.manual_seed(seed)
+
+
+def make_loader(
+    dataset: IterableDataset, data: DataConfig, collate_fn: Callable,
+    seed: int, training: bool, pin_memory: bool,
+) -> DataLoader:
+    """Create a correctly configured IterableDataset DataLoader.
+
+    ``prefetch_factor`` is only passed when workers exist; ``pin_memory`` is
+    only enabled on CUDA; workers are seeded; and persistent workers are used
+    for training streams so that network iterators are not rebuilt each epoch.
+    """
+    num_workers = data.num_workers
+    if os.name == "nt" and num_workers > 0:
+        # Windows uses spawn: the streaming dataset holds closure-based
+        # factories and Hugging Face iterators that cannot be pickled.  Forked
+        # workers on Linux/macOS do not have this limitation.
+        LOGGER.warning("num_workers=%d is not supported on Windows spawn; using 0", num_workers)
+        num_workers = 0
+    kwargs: dict[str, Any] = {
+        "batch_size": data.batch_size,
+        "num_workers": num_workers,
+        "collate_fn": collate_fn,
+        "pin_memory": pin_memory,
+        "drop_last": training and data.drop_last,
+        "worker_init_fn": functools.partial(_worker_init, seed=seed),
+        "generator": torch.Generator().manual_seed(seed),
+    }
+    if num_workers > 0:
+        kwargs["prefetch_factor"] = data.prefetch_factor or 2
+        kwargs["persistent_workers"] = training
+    return DataLoader(dataset, **kwargs)
+
+
+def build_val_batches(loader: DataLoader, n_batches: int) -> list[dict[str, torch.Tensor]]:
+    batches: list[dict[str, torch.Tensor]] = []
+    iterator = iter(loader)
+    for _ in range(n_batches):
+        try:
+            batches.append(next(iterator))
+        except StopIteration:
+            break
+    if not batches:
+        raise RuntimeError("Validation stream produced no batches")
+    if len(batches) < n_batches:
+        LOGGER.warning("Only %d/%d validation batches were available", len(batches), n_batches)
+    return batches
+
+
+# ---- Synthetic sources and a tiny tokenizer for offline smoke tests ----
+
+class SyntheticTextStream:
+    """Deterministic synthetic text; no network, no tokenizer dependency."""
+
+    def __init__(self, seed: int = 0):
+        self.rng = random.Random(seed)
+
+    def __iter__(self) -> Iterator[str]:
+        templates = [
+            "def add(a, b):\n    return a + b\n",
+            "Question: What is {a} + {b}?\nAnswer: {c}\n",
+            "The quick brown fox jumps over the lazy dog. " * 4,
+            "Theorem: if a = {a} and b = {b}, then a + b = {c}.\n",
+        ]
+        while True:
+            a, b = self.rng.randint(0, 99), self.rng.randint(0, 99)
+            yield self.rng.choice(templates).format(a=a, b=b, c=a + b)
+
+
+class SyntheticChatStream:
+    def __init__(self, seed: int = 0):
+        self.rng = random.Random(seed)
+
+    def __iter__(self) -> Iterator[ChatMessages]:
+        while True:
+            a, b = self.rng.randint(0, 20), self.rng.randint(0, 20)
+            yield [
+                {"role": "user", "content": f"What is {a} + {b}?"},
+                {"role": "assistant", "content": _think(
+                    f"{a} + {b} = {a + b}", f"The final answer is \\boxed{{{a + b}}}")},
+            ]
+
+
+class CharTokenizer:
+    """Minimal tokenizer implementing the subset used by this module.
+
+    Vocabulary: 0=pad, 1=eos, 2=bos, 3=unk, 4..255=characters.  It is only for
+    ``smoke-test`` and unit tests; real runs must use a trained fast tokenizer.
+    """
+
+    pad_token_id = 0
+    eos_token_id = 1
+    bos_token_id = 2
+    unk_token_id = 3
+    vocab_size = 256
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        return [4 + (ord(ch) % 252) for ch in str(text)]
+
+    def decode(self, ids: Sequence[int], skip_special_tokens: bool = True) -> str:
+        out = []
+        for i in ids:
+            i = int(i)
+            if i < 4:
+                continue
+            out.append(chr((i - 4) % 128) if (i - 4) % 128 >= 32 else " ")
+        return "".join(out)
+
+    def __call__(self, texts, add_special_tokens: bool = False,
+                 return_attention_mask: bool = False, truncation: bool = False,
+                 max_length: int | None = None, **kwargs):
+        if isinstance(texts, str):
+            texts = [texts]
+        encoded = []
+        for text in texts:
+            ids = self.encode(text, add_special_tokens=add_special_tokens)
+            if truncation and max_length is not None:
+                ids = ids[:max_length]
+            encoded.append(ids)
+        return {"input_ids": encoded}
+
+    def add_special_tokens(self, *args, **kwargs) -> None:
+        return None
+
+    def __len__(self) -> int:
+        return self.vocab_size
+
+
+# ---------------------------------------------------------------------------
+# Dataset assembly
+# ---------------------------------------------------------------------------
+
+
+def mined_chat_factory(path: str) -> SourceFactory:
+    """Read rejection-sampled trajectories from JSONL, repeating indefinitely."""
+    def factory(split: str = "train", revision: str | None = None,
+                shard_id: int = 0, num_shards: int = 1, seed: int = 0) -> Iterator[ChatMessages]:
+        file = Path(path)
+        if not file.exists():
+            raise FileNotFoundError(
+                f"Mined data not found: {file}. Run the `mine` command first."
+            )
+        while True:
+            with file.open("r", encoding="utf-8") as fh:
+                for line_index, line in enumerate(fh):
+                    if line_index % max(1, num_shards) != shard_id:
+                        continue
+                    if not line.strip():
+                        continue
+                    record = json.loads(line)
+                    messages = record.get("messages")
+                    if messages:
+                        yield messages
+
+    return factory
+
+
+def _with_mined_specs(base: Sequence[DatasetSpec], mined_path: str, mined_weight: float) -> list[DatasetSpec]:
+    """Blend original SFT data with mined trajectories; weights are renormalized."""
+    mined = Path(mined_path)
+    if not mined.exists() or mined.stat().st_size == 0:
+        raise FileNotFoundError(
+            f"Mined data not found or empty: {mined_path}. Run `mine` before phase='rl'."
+        )
+    if not 0.0 < mined_weight < 1.0:
+        raise ValueError("mined_weight must be in (0, 1) for phase='rl'")
+    scale = 1.0 - mined_weight
+    specs = [
+        DatasetSpec(s.name, s.factory, s.weight * scale, s.kind, s.revision)
+        for s in base
+    ]
+    specs.append(DatasetSpec("mined", mined_chat_factory(mined_path), mined_weight, "chat"))
+    _validate_weights(specs, "RL mixture")
+    return specs
+
+
+def _synthetic_text_factory(seed: int) -> SourceFactory:
+    def factory(split: str = "train", revision: str | None = None,
+                shard_id: int = 0, num_shards: int = 1, seed: int = 0) -> Iterator[str]:
+        yield from iter(SyntheticTextStream(seed=seed + shard_id))
+
+    return factory
+
+
+def _synthetic_chat_factory(seed: int) -> SourceFactory:
+    def factory(split: str = "train", revision: str | None = None,
+                shard_id: int = 0, num_shards: int = 1, seed: int = 0) -> Iterator[ChatMessages]:
+        yield from iter(SyntheticChatStream(seed=seed + shard_id))
+
+    return factory
+
+
+def build_dataloaders(
+    cfg: ExperimentConfig, tokenizer: Any, rank: int = 0, world_size: int = 1,
+    smoke: bool = False,
+) -> tuple[DataLoader, list[dict[str, torch.Tensor]]]:
+    """Build training and fixed validation streams.
+
+    Validation is a deterministic document-level holdout (same sources,
+    disjoint hash bucket), not the first N training batches.  For final
+    paper numbers, also evaluate on the official benchmark splits via
+    ``evaluate_benchmark``; the holdout is for checkpoint selection.
+    """
+    data = cfg.data
+    pin = torch.cuda.is_available()
+    if smoke:
+        text_specs = [DatasetSpec("synthetic-text", _synthetic_text_factory(0), 1.0, "text")]
+        chat_specs = [DatasetSpec("synthetic-chat", _synthetic_chat_factory(0), 1.0, "chat")]
+        data = data.model_copy(update={"holdout_permille": 200})
+    else:
+        text_specs = list(PRETRAIN_SPECS)
+        chat_specs = list(SFT_SPECS)
+        if cfg.train.phase == "rl":
+            chat_specs = _with_mined_specs(chat_specs, cfg.mined_data_path, cfg.mined_weight)
+
+    if data.holdout_permille <= 0:
+        raise ValueError("holdout_permille must be > 0 to build a validation split")
+
+    if cfg.train.phase == "pretrain":
+        train_ds = TokenMixture(
+            text_specs, tokenizer, data.seq_len, data.shuffle_buffer, cfg.train.seed,
+            split="train", holdout=False, holdout_permille=data.holdout_permille,
+            rank=rank, world_size=world_size,
+            tokenizer_batch_size=data.tokenizer_batch_size,
+        )
+        val_ds = TokenMixture(
+            text_specs, tokenizer, data.seq_len, data.shuffle_buffer, cfg.train.seed,
+            split="train", holdout=True, holdout_permille=data.holdout_permille,
+            rank=rank, world_size=world_size,
+            tokenizer_batch_size=data.tokenizer_batch_size,
+        )
+        collate = collate_pretrain
+    else:
+        train_ds = ChatSFTMixture(
+            chat_specs, tokenizer, data.seq_len, data.shuffle_buffer, cfg.train.seed,
+            split="train", holdout=False, holdout_permille=data.holdout_permille,
+            rank=rank, world_size=world_size,
+        )
+        val_ds = ChatSFTMixture(
+            chat_specs, tokenizer, data.seq_len, data.shuffle_buffer, cfg.train.seed,
+            split="train", holdout=True, holdout_permille=data.holdout_permille,
+            rank=rank, world_size=world_size,
+        )
+        collate = functools.partial(
+            collate_sft, seq_len=data.seq_len, pad_id=int(tokenizer.pad_token_id)
+        )
+
+    train_loader = make_loader(train_ds, data, collate, cfg.train.seed, True, pin)
+    val_loader = make_loader(val_ds, data, collate, cfg.train.seed + 17, False, pin)
+    val_batches = build_val_batches(val_loader, data.val_batches)
+    LOGGER.info(
+        "Data ready: seq_len=%d, batch=%d, grad_accum=%d, workers=%d, val_batches=%d",
+        data.seq_len, data.batch_size, data.grad_accum, data.num_workers, len(val_batches),
+    )
+    return train_loader, val_batches
+
+
+# ---------------------------------------------------------------------------
+# Benchmark registry (official splits only)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Benchmark:
+    name: str
+    spec: DatasetSpec
+    split: str
+    task_type: Literal["math", "bool", "copa", "lm"]
+    max_new_tokens: int = 256
+
+
+# Rejection sampling must use the *training* split.  Using
+# BENCHMARKS["gsm8k"] here would mine the test set and leak every evaluation
+# question into fine-tuning, so it has a separate spec.
+GSM8K_TRAIN_SPEC = DatasetSpec(
+    "gsm8k-train", hf_chat_factory("openai/gsm8k", "main", gsm8k_messages),
+    1.0, "chat",
+)
+
+BENCHMARKS: dict[str, Benchmark] = {
+    "gsm8k": Benchmark(
+        "gsm8k",
+        DatasetSpec("gsm8k", hf_chat_factory("openai/gsm8k", "main", gsm8k_messages), 1.0, "chat"),
+        "test", "math", 256,
+    ),
+    "copa": Benchmark(
+        "copa",
+        # SuperGLUE's official COPA validation split (the test labels are
+        # hidden).  ``balanced-copa`` used by the old script is not the
+        # canonical benchmark and should not be reported as COPA test.
+        DatasetSpec("copa", hf_chat_factory("aps/super_glue", "copa", copa_messages), 1.0, "chat"),
+        "validation", "copa", 32,
+    ),
+    "ruletaker": Benchmark(
+        "ruletaker",
+        DatasetSpec("ruletaker", hf_chat_factory("tasksource/ruletaker", None, ruletaker_messages), 1.0, "chat"),
+        "test", "bool", 32,
+    ),
+    "boolq": Benchmark(
+        "boolq",
+        DatasetSpec("boolq", hf_chat_factory("google/boolq", None, boolq_messages), 1.0, "chat"),
+        "validation", "bool", 16,
+    ),
+    "smoltalk": Benchmark(
+        "smoltalk",
+        DatasetSpec("smoltalk", hf_chat_factory("HuggingFaceTB/smoltalk", "all", smoltalk_messages), 1.0, "chat"),
+        "test", "lm", 0,
+    ),
+    "wikitext": Benchmark(
+        "wikitext",
+        DatasetSpec("wikitext", hf_text_factory("Salesforce/wikitext", "wikitext-103-raw-v1", "text"), 1.0, "text"),
+        "test", "lm", 0,
+    ),
+}
+
+
+def load_benchmark(bench: Benchmark, seed: int = 0) -> Iterator[Any]:
+    """Load the official split with no training/validation overlap.
+
+    Magicoder is intentionally absent: it is used in pretraining, so its
+    "test" rows are contaminated.  Never report it as a held-out benchmark.
+    """
+    return bench.spec.factory(
+        split=bench.split, revision=bench.spec.revision,
+        shard_id=0, num_shards=1, seed=seed,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Answer extraction and statistics
+# ---------------------------------------------------------------------------
+
+
+def extract_after_think(text: str) -> str:
+    """Return the final answer segment after the last closing think tag.
+
+    Both the trained boundary token and the plain ``</think>`` spelling are
+    accepted; otherwise a checkpoint trained on one form would be scored as
+    invalid on the other.
+    """
+    best_pos = -1
+    best_len = 0
+    for marker in (THINK_END, "</think>"):
+        pos = text.rfind(marker)
+        if pos > best_pos:
+            best_pos, best_len = pos, len(marker)
+    if best_pos >= 0:
+        return text[best_pos + best_len:].strip()
+    return text.strip()
+
+
+def extract_boxed(text: str) -> str | None:
+    """Extract the last \\boxed{...} content, tolerating nested braces poorly.
+
+    GSM8K answers are simple arithmetic, so a non-nested regex is sufficient.
+    For arbitrary LaTeX, use a balanced-brace parser.
+    """
+    matches = re.findall(r"\\boxed\{([^{}]+)\}", text)
+    return matches[-1].strip() if matches else None
+
+
+def parse_number(text: str | None) -> Fraction | None:
+    """Parse an integer, decimal, signed number, or simple fraction exactly.
+
+    ``Fraction`` avoids the float round-off that makes ``0.1 + 0.2`` compare
+    unequal to ``0.3``.  Percent signs and units are stripped; if the result
+    is not numeric, ``None`` is returned (and counted as invalid).
+    """
+    if text is None:
+        return None
+    s = clean_text(text).strip()
+    s = s.strip("$").replace(",", "").replace("%", "").strip()
+    s = s.rstrip(".")
+    if not s:
+        return None
+    try:
+        if "/" in s and s.count("/") == 1:
+            num, den = s.split("/")
+            return Fraction(Decimal(num.strip())) / Fraction(Decimal(den.strip()))
+        return Fraction(Decimal(s))
+    except (InvalidOperation, ValueError, ZeroDivisionError):
+        return None
+
+
+def math_equal(prediction: str | None, target: str | None) -> bool:
+    p, t = parse_number(prediction), parse_number(target)
+    if p is not None and t is not None:
+        return p == t
+    if prediction is None or target is None:
+        return False
+    norm = lambda x: re.sub(r"\s+", "", x).lower()
+    return norm(prediction) == norm(target)
+
+
+def extract_choice(text: str) -> int | None:
+    segment = extract_after_think(text)
+    matches = re.findall(r"(?:option|choice)?\s*([01])\b", segment, flags=re.IGNORECASE)
+    if matches:
+        return int(matches[-1])
+    matches = re.findall(r"(?:option|choice)\s*([01])\b", text, flags=re.IGNORECASE)
+    return int(matches[-1]) if matches else None
+
+
+def extract_bool(text: str) -> bool | None:
+    segment = extract_after_think(text)
+    matches = re.findall(r"\b(true|false|yes|no)\b", segment, flags=re.IGNORECASE)
+    if matches:
+        return matches[-1].lower() in {"true", "yes"}
+    return None
+
+
+def wilson_interval(successes: int, n: int, z: float = 1.959963984540054) -> tuple[float, float]:
+    """Wilson score interval for a binomial proportion (Wilson, 1927).
+
+    Preferred to the normal approximation when accuracy is near 0 or 1 or n is
+    small, both of which are common for reasoning benchmarks.
+    """
+    if n <= 0:
+        return (0.0, 1.0)
+    p = successes / n
+    denom = 1.0 + z * z / n
+    centre = (p + z * z / (2 * n)) / denom
+    half = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / denom
+    return (max(0.0, centre - half), min(1.0, centre + half))
+
+
+def mcnemar_test(pred_a: str | Path, pred_b: str | Path) -> dict[str, float]:
+    """Paired McNemar test between two prediction JSONL files.
+
+    Rows are aligned by ``id``.  ``b`` is A-correct/B-wrong; ``c`` is
+    A-wrong/B-correct.  The continuity-corrected chi-square statistic has one
+    degree of freedom; ``erfc(sqrt(x/2))`` is its survival function.
+    """
+    def load(path: str | Path) -> dict[str, bool]:
+        out = {}
+        with Path(path).open("r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.strip():
+                    row = json.loads(line)
+                    out[str(row["id"])] = bool(row.get("correct", False))
+        return out
+
+    a, b = load(pred_a), load(pred_b)
+    ids = sorted(set(a) & set(b))
+    n01 = sum(1 for i in ids if a[i] and not b[i])
+    n10 = sum(1 for i in ids if not a[i] and b[i])
+    discordant = n01 + n10
+    if discordant == 0:
+        return {"n": len(ids), "b": n01, "c": n10, "statistic": 0.0, "p_value": 1.0}
+    statistic = (abs(n01 - n10) - 1.0) ** 2 / discordant
+    p_value = math.erfc(math.sqrt(max(0.0, statistic) / 2.0))
+    return {
+        "n": float(len(ids)), "b": float(n01), "c": float(n10),
+        "statistic": float(statistic), "p_value": float(p_value),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Benchmark evaluation
+# ---------------------------------------------------------------------------
+
+
+def _encode_lm_example(tokenizer: Any, text: str, seq_len: int) -> tuple[torch.Tensor, torch.Tensor] | None:
+    ids = tokenizer(
+        text, add_special_tokens=False, return_attention_mask=False,
+        truncation=True, max_length=seq_len + 1,
+    )["input_ids"]
+    if len(ids) < 2:
+        return None
+    ids = ids[: seq_len + 1]
+    return torch.tensor(ids[:-1]), torch.tensor(ids[1:])
+
+
+def _encode_chat_example(
+    tokenizer: Any, messages: ChatMessages, seq_len: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int] | None:
+    """Return input/target/mask/prompt_len for teacher-forced scoring."""
+    prompt = encode_prompt(messages[:-1], tokenizer)
+    answer = str(messages[-1]["content"])
+    answer_ids = tokenizer(answer, add_special_tokens=False, return_attention_mask=False)["input_ids"]
+    full = prompt + list(answer_ids) + [int(tokenizer.eos_token_id)]
+    if len(full) < 2 or len(prompt) == 0:
+        return None
+    if len(full) > seq_len + 1:
+        return None
+    mask = [0] * len(prompt) + [1] * (len(answer_ids) + 1)
+    return (
+        torch.tensor(full[:-1]), torch.tensor(full[1:]),
+        torch.tensor(mask[1:], dtype=torch.float32), len(prompt),
+    )
+
+
+def _target_from_messages(messages: ChatMessages, task_type: str) -> Any:
+    answer = str(messages[-1]["content"])
+    if task_type == "math":
+        return extract_boxed(answer)
+    if task_type == "copa":
+        match = re.search(r"Option\s+([01])", answer)
+        return int(match.group(1)) if match else None
+    if task_type == "bool":
+        return extract_bool(answer)
+    return None
+
+
+def _prediction_from_text(text: str, task_type: str) -> Any:
+    if task_type == "math":
+        boxed = extract_boxed(text)
+        if boxed is not None:
+            return boxed
+        segment = extract_after_think(text)
+        numbers = re.findall(r"-?\d[\d,]*(?:\.\d+)?(?:/\d+)?", segment)
+        return numbers[-1].replace(",", "") if numbers else None
+    if task_type == "copa":
+        return extract_choice(text)
+    if task_type == "bool":
+        return extract_bool(text)
+    return None
+
+
+def _is_correct(prediction: Any, target: Any, task_type: str) -> bool:
+    if prediction is None or target is None:
+        return False
+    if task_type == "math":
+        return math_equal(str(prediction), str(target))
+    return prediction == target
+
+
+@torch.no_grad()
+def evaluate_benchmark(
+    model: nn.Module, tokenizer: Any, cfg: ExperimentConfig, benchmark: Benchmark,
+    device: torch.device, limit: int | None = None,
+    output_jsonl: str | Path | None = None,
+) -> dict[str, Any]:
+    """Evaluate one benchmark on its official split.
+
+    Loss is computed teacher-forced over the answer only (prompt tokens are
+    masked), so it measures the conditional answer distribution.  For LM
+    benchmarks the loss is over all tokens.  Generation is greedy by default
+    (``eval_temperature=0``) for reproducibility; set a positive temperature
+    only if you intend to study sampling variance.
+    """
+    raw = unwrap_model(model)
+    was_training = raw.training
+    raw.eval()
+    rows: list[dict[str, Any]] = []
+    skipped = 0
+    limit = cfg.eval_limit if limit is None else limit
+    stream = load_benchmark(benchmark, seed=cfg.train.seed)
+    try:
+        for index, row in enumerate(stream):
+            if limit is not None and index >= limit:
+                break
+            record: dict[str, Any] = {"id": f"{benchmark.name}-{index}"}
+            if benchmark.task_type == "lm":
+                text = row if isinstance(row, str) else str(row.get("text", ""))
+                encoded = _encode_lm_example(tokenizer, text, cfg.data.seq_len)
+                if encoded is None:
+                    skipped += 1
+                    continue
+                input_ids, targets = encoded
+                with autocast_context(device, cfg.train.precision):
+                    out = raw(
+                        input_ids[None].to(device), targets=targets[None].to(device),
+                        attention_mask=None,
+                    )
+                n = float(out.diagnostics["n_valid"].item())
+                loss_sum = float(out.diagnostics["final_cce_sum"].item())
+                record.update({
+                    "loss": loss_sum / max(n, 1.0), "nll": loss_sum,
+                    "tokens": n, "correct": None, "prediction": None,
+                    "target": None, "invalid": None,
+                })
+                rows.append(record)
+                continue
+
+            messages = row
+            target = _target_from_messages(messages, benchmark.task_type)
+            encoded = _encode_chat_example(tokenizer, messages, cfg.data.seq_len)
+            if encoded is None:
+                skipped += 1
+                continue
+            input_ids, targets, mask, prompt_len = encoded
+            prompt_ids = input_ids[:prompt_len]
+            if prompt_len >= cfg.model.max_seq_len:
+                skipped += 1
+                continue
+
+            with autocast_context(device, cfg.train.precision):
+                out = raw(
+                    input_ids[None].to(device), targets=targets[None].to(device),
+                    loss_mask=mask[None].to(device),
+                    attention_mask=torch.ones_like(input_ids)[None].to(device),
+                )
+            n = float(out.diagnostics["n_valid"].item())
+            loss_sum = float(out.diagnostics["final_cce_sum"].item())
+
+            generated = raw.generate(
+                prompt_ids[None].to(device),
+                max_new_tokens=min(
+                    benchmark.max_new_tokens,
+                    cfg.model.max_seq_len - prompt_len,
+                ),
+                eos_id=int(tokenizer.eos_token_id),
+                temperature=cfg.eval_temperature,
+                top_k=None if cfg.eval_temperature <= 0 else 50,
+                top_p=None if cfg.eval_temperature <= 0 else 0.9,
+            )
+            continuation = decode_tokens(tokenizer, generated[0, prompt_len:].tolist())
+            prediction = _prediction_from_text(continuation, benchmark.task_type)
+            correct = _is_correct(prediction, target, benchmark.task_type)
+            record.update({
+                "loss": loss_sum / max(n, 1.0), "nll": loss_sum,
+                "tokens": n, "prompt": decode_tokens(tokenizer, prompt_ids),
+                "prediction": prediction, "target": target,
+                "raw_prediction": continuation, "correct": correct,
+                "invalid": prediction is None,
+            })
+            rows.append(record)
+    finally:
+        raw.train(was_training)
+
+    if output_jsonl is not None:
+        path = Path(output_jsonl)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("w", encoding="utf-8") as fh:
+            for record in rows:
+                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+    total_tokens = sum(r.get("tokens", 0.0) for r in rows)
+    total_nll = sum(r.get("nll", 0.0) for r in rows)
+    mean_loss = total_nll / max(total_tokens, 1.0)
+
+    if benchmark.task_type == "lm":
+        return {
+            "benchmark": benchmark.name, "n": len(rows), "skipped": skipped,
+            "loss": mean_loss, "ppl": math.exp(min(mean_loss, 20.0)),
+            "accuracy": None, "ci_low": None, "ci_high": None,
+            "invalid_rate": None, "predictions": str(output_jsonl) if output_jsonl else None,
+        }
+
+    valid_rows = [r for r in rows if r.get("correct") is not None]
+    correct = sum(1 for r in valid_rows if r["correct"])
+    n = len(valid_rows)
+    accuracy = correct / n if n else 0.0
+    low, high = wilson_interval(correct, n)
+    invalid = sum(1 for r in valid_rows if r.get("invalid"))
+    return {
+        "benchmark": benchmark.name, "n": n, "skipped": skipped,
+        "accuracy": accuracy, "ci_low": low, "ci_high": high,
+        "invalid_rate": invalid / n if n else 0.0,
+        "loss": mean_loss, "ppl": math.exp(min(mean_loss, 20.0)),
+        "predictions": str(output_jsonl) if output_jsonl else None,
+    }
+
+
+def run_evaluation(
+    cfg: ExperimentConfig, model: nn.Module, tokenizer: Any, device: torch.device,
+    names: Sequence[str] | None = None, output_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Evaluate a list of benchmarks and return a JSON-serializable summary."""
+    names = list(names) if names else list(BENCHMARKS)
+    unknown = [n for n in names if n not in BENCHMARKS]
+    if unknown:
+        raise ValueError(f"Unknown benchmarks: {unknown}; choose from {list(BENCHMARKS)}")
+    out_dir = Path(output_dir or (Path(cfg.output_dir) / cfg.run_name))
+    results: dict[str, Any] = {}
+    for name in names:
+        pred_path = out_dir / f"eval_{name}.jsonl" if cfg.save_predictions else None
+        LOGGER.info("Evaluating %s on official split '%s'", name, BENCHMARKS[name].split)
+        result = evaluate_benchmark(
+            model, tokenizer, cfg, BENCHMARKS[name], device, output_jsonl=pred_path
+        )
+        results[name] = result
+        if result["accuracy"] is not None:
+            LOGGER.info(
+                "%s: acc %.4f [%.4f, %.4f], invalid %.3f, n=%d, skipped=%d",
+                name, result["accuracy"], result["ci_low"], result["ci_high"],
+                result["invalid_rate"], result["n"], result["skipped"],
+            )
+        else:
+            LOGGER.info("%s: loss %.4f, ppl %.2f, n=%d, skipped=%d",
+                        name, result["loss"], result["ppl"], result["n"], result["skipped"])
+    summary_path = out_dir / "eval_summary.json"
+    summary_path.parent.mkdir(parents=True, exist_ok=True)
+    summary_path.write_text(json.dumps(results, indent=2), encoding="utf-8")
+    LOGGER.info("Wrote evaluation summary to %s", summary_path)
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Rejection-sampling fine-tuning (STaR / RFT / ReST family)
+# ---------------------------------------------------------------------------
+
+
+@torch.no_grad()
+def mine_rejection_samples(
+    model: nn.Module, tokenizer: Any, cfg: ExperimentConfig, device: torch.device,
+    limit: int | None = None, output_path: str | Path | None = None,
+) -> dict[str, int]:
+    """Sample GSM8K solutions, keep trajectories whose boxed answer is right.
+
+    This is expert iteration/rejection-sampling fine-tuning, not policy-gradient
+    RL: there is no reward model, no value function, and no policy gradient.
+    The kept trajectories are later used as ordinary supervised targets.
+    """
+    raw = unwrap_model(model)
+    was_training = raw.training
+    raw.eval()
+    out_path = Path(output_path or cfg.mined_data_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    # Train split only: mining the test set would leak GSM8K evaluation rows.
+    stream = GSM8K_TRAIN_SPEC.factory(
+        split="train", revision=None, shard_id=0, num_shards=1, seed=cfg.train.seed,
+    )
+    limit = cfg.mine_limit if limit is None else limit
+    attempted = kept = invalid = 0
+    seen: set[str] = set()
+
+    try:
+        with out_path.open("w", encoding="utf-8") as fh:
+            for index, row in enumerate(stream):
+                if index >= limit:
+                    break
+                messages = row
+                target_text = _target_from_messages(messages, "math")
+                target = parse_number(target_text)
+                if target is None:
+                    continue
+                prompt_ids = encode_prompt(messages[:-1], tokenizer)
+                if not prompt_ids or len(prompt_ids) >= cfg.model.max_seq_len:
+                    continue
+                prompt = torch.tensor([prompt_ids], dtype=torch.long, device=device)
+                outputs = raw.generate(
+                    prompt,
+                    max_new_tokens=min(256, cfg.model.max_seq_len - len(prompt_ids)),
+                    eos_id=int(tokenizer.eos_token_id),
+                    temperature=cfg.mine_temperature,
+                    top_k=50,
+                    top_p=cfg.mine_top_p,
+                    num_return_sequences=cfg.mine_samples_per_prompt,
+                )
+                for row_idx in range(outputs.shape[0]):
+                    attempted += 1
+                    text = decode_tokens(tokenizer, outputs[row_idx, len(prompt_ids):].tolist())
+                    prediction_text = _prediction_from_text(text, "math")
+                    prediction = parse_number(prediction_text)
+                    if prediction is None:
+                        invalid += 1
+                        continue
+                    if prediction != target:
+                        continue
+                    key = f"{index}:{prediction}"
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    kept += 1
+                    record = {
+                        "messages": messages[:-1] + [{"role": "assistant", "content": text}],
+                        "meta": {
+                            "source": "gsm8k-train", "split": "train",
+                            "index": index,
+                            "target": str(target), "prediction": str(prediction),
+                        },
+                    }
+                    fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+                if (index + 1) % 50 == 0:
+                    LOGGER.info(
+                        "mined %d/%d questions | kept %d | invalid %d",
+                        index + 1, limit, kept, invalid,
+                    )
+    finally:
+        raw.train(was_training)
+    LOGGER.info(
+        "Rejection sampling: attempted=%d kept=%d invalid=%d -> %s",
+        attempted, kept, invalid, out_path,
+    )
+    return {"attempted": attempted, "kept": kept, "invalid": invalid}
+
+
+# ---------------------------------------------------------------------------
+# Trainer
+# ---------------------------------------------------------------------------
+
+
+def unwrap_model(model: nn.Module) -> nn.Module:
+    """Strip DDP and torch.compile wrappers for state_dict and generation."""
+    raw = model
+    if hasattr(raw, "module"):
+        raw = raw.module
+    if hasattr(raw, "_orig_mod"):
+        raw = raw._orig_mod
+    return raw
+
+
+class Logger:
+    """Thin W&B wrapper; a no-op when wandb is disabled or absent."""
+
+    def __init__(self, project: str, run_name: str, mode: str, config: dict, job_type: str = "train"):
+        self.run = None
+        self._wandb = None
+        if mode == "disabled":
+            return
+        try:
+            import wandb
+        except ImportError:
+            LOGGER.warning("wandb is not installed; logging disabled")
+            return
+        if os.environ.get("WANDB_DISABLED", "").lower() in {"1", "true", "yes"}:
+            LOGGER.warning("WANDB_DISABLED is set; logging disabled")
+            return
+        self._wandb = wandb
+        self.run = wandb.init(project=project, name=run_name, mode=mode, config=config, job_type=job_type)
+
+    def log(self, metrics: dict[str, Any], step: int) -> None:
+        if self.run is not None:
+            self.run.log(metrics, step=int(step))
+
+    def log_text(self, key: str, text: str, step: int) -> None:
+        if self.run is not None:
+            import html
+
+            self.run.log({key: self._wandb.Html(f"<pre>{html.escape(text)}</pre>")}, step=int(step))
+
+    def finish(self) -> None:
+        if self.run is not None:
+            self.run.finish()
+            self.run = None
+
+
+class Trainer:
+    """One training loop for all phases and architectures.
+
+    The loop is step-based (not epoch-based), which matches how modern LM
+    training budgets are specified.  ``grad_accum`` microbatches produce one
+    optimizer step; the loss is divided by ``grad_accum`` before backward.
+    """
+
+    def __init__(
+        self, model: nn.Module, tokenizer: Any, cfg: ExperimentConfig,
+        train_loader: DataLoader, val_batches: list[dict[str, torch.Tensor]],
+        device: torch.device, logger: Logger, rank: int = 0, world_size: int = 1,
+    ):
+        self.model = model
+        self.raw_model = unwrap_model(model)
+        self.tokenizer = tokenizer
+        self.cfg = cfg
+        self.train_loader = train_loader
+        self.val_batches = val_batches
+        self.device = device
+        self.logger = logger
+        self.rank = rank
+        self.world_size = world_size
+        self.step = 0
+        self.best_val = float("inf")
+        self.bad_steps = 0
+        self.history: list[dict[str, float]] = []
+
+        self.optimizer = self._build_optimizer()
+        self.scheduler = self._build_scheduler()
+        self.scaler = make_grad_scaler(device, cfg.train.precision)
+
+    # ---- construction ----
+
+    def _build_optimizer(self) -> torch.optim.Optimizer:
+        decay: list[nn.Parameter] = []
+        no_decay: list[nn.Parameter] = []
+        for name, param in self.model.named_parameters():
+            if not param.requires_grad:
+                continue
+            # Decay matrix weights only; never embeddings, norms, or biases.
+            if param.ndim >= 2 and not any(tag in name for tag in ("embed", "norm", "bias")):
+                decay.append(param)
+            else:
+                no_decay.append(param)
+        groups = [
+            {"params": decay, "weight_decay": self.cfg.train.weight_decay},
+            {"params": no_decay, "weight_decay": 0.0},
+        ]
+        kwargs = dict(
+            lr=self.cfg.train.lr,
+            betas=(self.cfg.train.beta1, self.cfg.train.beta2),
+            eps=self.cfg.train.adam_eps,
+        )
+        if self.device.type == "cuda":
+            try:
+                return torch.optim.AdamW(groups, fused=True, **kwargs)
+            except (RuntimeError, TypeError):
+                LOGGER.warning("fused AdamW unavailable; using the standard kernel")
+        return torch.optim.AdamW(groups, **kwargs)
+
+    def _build_scheduler(self) -> torch.optim.lr_scheduler.LambdaLR:
+        train = self.cfg.train
+
+        def scale(step: int) -> float:
+            if step < train.warmup_steps:
+                return (step + 1) / train.warmup_steps
+            progress = min(1.0, (step - train.warmup_steps) / max(1, train.steps - train.warmup_steps))
+            cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+            return train.min_lr_ratio + (1.0 - train.min_lr_ratio) * cosine
+
+        return torch.optim.lr_scheduler.LambdaLR(self.optimizer, scale)
+
+    # ---- checkpointing ----
+
+    @staticmethod
+    def _strip_prefixes(state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        return {
+            k.replace("_orig_mod.", "").replace("module.", ""): v for k, v in state.items()
+        }
+
+    def _resize_embeddings(self, state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        """Resize embedding/head rows when the tokenizer vocabulary changed."""
+        key = "embed.weight"
+        if key not in state:
+            return state
+        old_rows, new_rows = state[key].shape[0], self.raw_model.embed.weight.shape[0]
+        if old_rows == new_rows:
+            return state
+        LOGGER.warning("Resizing embeddings from %d to %d rows", old_rows, new_rows)
+        kept = min(old_rows, new_rows)
+        with torch.no_grad():
+            self.raw_model.embed.weight[:kept].copy_(state[key][:kept])
+            if self.raw_model.embed.padding_idx is not None:
+                self.raw_model.embed.weight[self.raw_model.embed.padding_idx].zero_()
+        # Keep correctly shaped entries so load_state_dict does not report the
+        # already-copied parameters as missing.
+        state[key] = self.raw_model.embed.weight.detach().cpu()
+        head = getattr(self.raw_model, "lm_head", None)
+        if head is not None and "lm_head.weight" in state:
+            with torch.no_grad():
+                head.weight[:kept].copy_(state["lm_head.weight"][:kept])
+            state["lm_head.weight"] = head.weight.detach().cpu()
+        return state
+
+    def save(self, step: int, epoch: int = 0, is_best: bool = False) -> None:
+        if self.rank != 0:
+            return
+        out = Path(self.cfg.output_dir) / self.cfg.run_name
+        out.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "model": self.raw_model.state_dict(),
+            "optimizer": self.optimizer.state_dict(),
+            "scheduler": self.scheduler.state_dict(),
+            "scaler": self.scaler.state_dict(),
+            "step": step,
+            "epoch": epoch,
+            "best_val": self.best_val,
+            "config": self.cfg.to_dict(),
+            "rng": get_rng_state(),
+            "tokenizer_sha256": sha256_file(self.cfg.tokenizer_path),
+        }
+        atomic_torch_save(payload, out / "last.pt")
+        if is_best:
+            atomic_torch_save(payload, out / "best.pt")
+        if step % self.cfg.train.checkpoint_every == 0:
+            atomic_torch_save(payload, out / f"step_{step:07d}.pt")
+            checkpoints = sorted(out.glob("step_*.pt"))
+            for old in checkpoints[: max(0, len(checkpoints) - self.cfg.train.keep_last_n)]:
+                old.unlink(missing_ok=True)
+
+    def load(self, path: str | Path, reset_optimizer: bool = False) -> int:
+        path = Path(path)
+        if not path.exists():
+            raise FileNotFoundError(f"Checkpoint not found: {path}")
+        try:
+            ckpt = torch.load(path, map_location="cpu", weights_only=True)
+        except TypeError:  # PyTorch < 2.6
+            ckpt = torch.load(path, map_location="cpu")
+        except Exception as exc:
+            raise RuntimeError(
+                f"Could not load checkpoint safely ({exc}); only load trusted files"
+            ) from exc
+
+        state = ckpt.get("model", ckpt.get("model_state_dict", ckpt))
+        state = self._strip_prefixes(dict(state))
+        state = self._resize_embeddings(state)
+        load_state_strict(self.raw_model, state, path)
+
+        if not reset_optimizer and "optimizer" in ckpt:
+            try:
+                self.optimizer.load_state_dict(ckpt["optimizer"])
+            except ValueError as exc:
+                LOGGER.warning("Optimizer state mismatch (%s); starting fresh", exc)
+        if not reset_optimizer and "scheduler" in ckpt:
+            try:
+                self.scheduler.load_state_dict(ckpt["scheduler"])
+            except ValueError as exc:
+                LOGGER.warning("Scheduler state mismatch (%s); starting fresh", exc)
+        if not reset_optimizer and "scaler" in ckpt:
+            try:
+                self.scaler.load_state_dict(ckpt["scaler"])
+            except (ValueError, KeyError) as exc:
+                LOGGER.warning("Scaler state mismatch (%s); starting fresh", exc)
+        if not reset_optimizer and "rng" in ckpt:
+            set_rng_state(ckpt["rng"])
+        # A phase transition starts a new best-checkpoint track; inheriting the
+        # pretraining best_val can suppress every SFT "best" save.
+        self.best_val = (
+            float(ckpt.get("best_val", float("inf")))
+            if not reset_optimizer else float("inf")
+        )
+        step = int(ckpt.get("step", 0)) if not reset_optimizer else 0
+        LOGGER.info("Loaded %s at step %d", path, step)
+        return step
+
+    # ---- training and evaluation ----
+
+    def _move(self, batch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        return {
+            k: v.to(self.device, non_blocking=True)
+            for k, v in batch.items() if isinstance(v, torch.Tensor)
+        }
+
+    @torch.no_grad()
+    def evaluate(self) -> dict[str, float]:
+        was_training = self.model.training
+        self.model.eval()
+        final_sum = 0.0
+        final_n = 0.0
+        deep_sum = 0.0
+        count = 0
+        try:
+            for batch in self.val_batches:
+                batch = self._move(batch)
+                with autocast_context(self.device, self.cfg.train.precision):
+                    out = self.model(
+                        batch["input_ids"], targets=batch["targets"],
+                        loss_mask=batch.get("loss_mask"),
+                        attention_mask=batch.get("attention_mask"),
+                    )
+                if out.loss is None:
+                    continue
+                n = float(out.diagnostics["n_valid"].item())
+                final_sum += float(out.diagnostics["final_cce_sum"].item())
+                deep_sum += float(out.loss.item()) * n
+                final_n += n
+                count += 1
+            # DDP validation shards must be summed before computing metrics;
+            # otherwise each rank reports a different 1/world subset.
+            if self.world_size > 1 and torch.distributed.is_available() and torch.distributed.is_initialized():
+                packed = torch.tensor(
+                    [final_sum, deep_sum, final_n, float(count)],
+                    dtype=torch.float64, device=self.device,
+                )
+                torch.distributed.all_reduce(packed, op=torch.distributed.ReduceOp.SUM)
+                final_sum, deep_sum, final_n, count = (
+                    float(packed[0]), float(packed[1]), float(packed[2]), int(packed[3]),
+                )
+            if final_n == 0 or count == 0:
+                raise RuntimeError("Validation produced no valid tokens")
+            final_cce = final_sum / final_n
+            deep_cce = deep_sum / final_n
+            return {
+                "val_loss": final_cce,
+                "val_deep_cce": deep_cce,
+                "val_ppl": math.exp(min(final_cce, 20.0)),
+                "val_tokens": final_n,
+                "val_batches": float(count),
+            }
+        finally:
+            self.model.train(was_training)
+
+    def _log_generation(self, step: int) -> None:
+        if self.rank != 0:
+            return
+        try:
+            prompt = "User: What is 2 + 2?\n\nAssistant: "
+            ids = self.tokenizer.encode(prompt, add_special_tokens=False)
+            tensor = torch.tensor([ids], dtype=torch.long, device=self.device)
+            out = self.raw_model.generate(
+                tensor, max_new_tokens=40, eos_id=self.tokenizer.eos_token_id,
+                temperature=0.7, top_k=50, repetition_penalty=1.1,
+            )
+            text = decode_tokens(self.tokenizer, out[0].tolist())
+            self.logger.log_text("generation/sample", text, step)
+            LOGGER.info("sample@%d: %s", step, text.replace("\n", " ")[:200])
+        except Exception as exc:  # generation is diagnostic only
+            LOGGER.warning("Generation sample failed: %s", exc)
+
+    def fit(self) -> dict[str, float]:
+        train = self.cfg.train
+        accum = self.cfg.data.grad_accum
+        self.model.train()
+        # Create the stream once: the resume path advances this iterator rather
+        # than a throw-away copy (a bug that made fast-forwarding a no-op).
+        data_iter = iter(self.train_loader)
+
+        if train.resume:
+            last = Path(self.cfg.output_dir) / self.cfg.run_name / "last.pt"
+            if last.exists():
+                self.step = self.load(last, reset_optimizer=train.reset_optimizer)
+                skip = self.step * accum
+                # Streaming sources have no cheap seek.  Replaying hundreds of
+                # thousands of batches can take longer than the remaining run,
+                # so replay only a short prefix and be explicit about the loss
+                # of bit-exact data order.
+                replay_cap = 2_000
+                if 0 < skip <= replay_cap:
+                    LOGGER.info("Fast-forwarding the stream by %d microbatches", skip)
+                    for _ in range(skip):
+                        try:
+                            next(data_iter)
+                        except StopIteration:
+                            data_iter = iter(self.train_loader)
+                elif skip:
+                    LOGGER.warning(
+                        "Resuming at step %d: skipping %d microbatches is too "
+                        "expensive for streaming data; the input stream restarts "
+                        "from its current shard position (weights, optimizer, "
+                        "scheduler, scaler, and RNG are restored).",
+                        self.step, skip,
+                    )
+            else:
+                LOGGER.warning("resume=True but %s does not exist; starting fresh", last)
+        elif self.cfg.init_checkpoint:
+            # Phase transition: weights only, fresh optimizer/scheduler/step.
+            # Carrying the pretraining optimizer state into SFT is rarely
+            # desirable and was the source of the old step-counter confusion.
+            self.load(self.cfg.init_checkpoint, reset_optimizer=True)
+            self.step = 0
+            LOGGER.info("Initialized weights from %s (fresh optimizer)", self.cfg.init_checkpoint)
+
+        micro = 0
+        attempts = 0
+        run_loss = run_cce = run_final = 0.0
+        run_loss_n = run_final_n = 0.0
+        run_step_losses: list[float] = []
+        grad_norm = 0.0
+        epoch = 0
+
+        pbar = tqdm_range(train.steps - self.step, "train", initial=self.step, total=train.steps)
+        while self.step < train.steps:
+            if micro < accum:
+                try:
+                    batch = next(data_iter)
+                except StopIteration:
+                    data_iter = iter(self.train_loader)
+                    batch = next(data_iter)
+                attempts += 1
+                if attempts > accum * 20:
+                    raise RuntimeError("Too many consecutive unusable batches")
+                batch = self._move(batch)
+
+                # DDP: skip the all-reduce on all but the final microbatch.
+                sync_context = (
+                    self.model.no_sync()
+                    if micro < accum - 1 and hasattr(self.model, "no_sync")
+                    else contextlib.nullcontext()
+                )
+                with sync_context:
+                    with autocast_context(self.device, train.precision):
+                        out = self.model(
+                            batch["input_ids"], targets=batch["targets"],
+                            loss_mask=batch.get("loss_mask"),
+                            attention_mask=batch.get("attention_mask"),
+                        )
+                        loss = out.loss
+                    # Backward must run inside no_sync too: DDP decides whether
+                    # to all-reduce when the backward hooks fire.
+                    if loss is not None and torch.isfinite(loss).all():
+                        self.scaler.scale(loss / accum).backward()
+
+                if loss is None or not torch.isfinite(loss).all():
+                    self.bad_steps += 1
+                    LOGGER.warning("Non-finite loss at step %d; skipping microbatch", self.step)
+                    self.optimizer.zero_grad(set_to_none=True)
+                    micro = 0
+                    attempts = 0
+                    if self.bad_steps >= 10:
+                        raise RuntimeError("Ten non-finite losses; aborting")
+                    continue
+                with torch.no_grad():
+                    n = float(out.diagnostics["n_valid"].item())
+                    run_loss += float(loss.item()) * n
+                    run_cce += float(out.diagnostics["cce"].item()) * n
+                    run_final += float(out.diagnostics["final_cce"].item()) * n
+                    run_loss_n += n
+                    run_final_n += n
+                    run_step_losses.append(float(out.diagnostics["step_losses"][-1].item()))
+                micro += 1
+                pbar.set_postfix(loss=f"{run_final / max(run_final_n, 1):.4f}", step=self.step)
+                continue
+
+            # ---- optimizer step ----
+            self.scaler.unscale_(self.optimizer)
+            grad_norm = float(torch.nn.utils.clip_grad_norm_(
+                self.model.parameters(), max_norm=train.grad_clip or float("inf")
+            ).item())
+            if not math.isfinite(grad_norm):
+                self.bad_steps += 1
+                self.optimizer.zero_grad(set_to_none=True)
+                self.scaler.update()
+                micro = 0
+                attempts = 0
+                LOGGER.warning("Non-finite grad norm at step %d; skipping update", self.step)
+                if self.bad_steps >= 10:
+                    raise RuntimeError("Ten non-finite updates; aborting")
+                continue
+
+            self.scaler.step(self.optimizer)
+            self.scaler.update()
+            self.optimizer.zero_grad(set_to_none=True)
+            self.scheduler.step()
+            self.step += 1
+            self.bad_steps = 0
+            micro = 0
+            attempts = 0
+            pbar.update(1)
+
+            if self.step % train.log_every == 0 or self.step == 1:
+                lr = self.scheduler.get_last_lr()[0]
+                tokens = self.step * accum * self.cfg.data.batch_size * self.cfg.data.seq_len * self.world_size
+                metrics = {
+                    "train/loss": run_loss / max(run_loss_n, 1.0),
+                    "train/cce": run_cce / max(run_loss_n, 1.0),
+                    "train/final_cce": run_final / max(run_final_n, 1.0),
+                    "train/ppl": math.exp(min(run_final / max(run_final_n, 1.0), 20.0)),
+                    "train/lr": lr,
+                    "train/grad_norm": grad_norm,
+                    "train/tokens_seen": float(tokens),
+                    "train/supervised_tokens": run_loss_n,
+                    "train/step": float(self.step),
+                }
+                self.logger.log(metrics, self.step)
+                LOGGER.info(
+                    "step %d/%d | loss %.4f | final_ce %.4f | ppl %.1f | lr %.2e | gnorm %.3f | tokens %s",
+                    self.step, train.steps, metrics["train/loss"], metrics["train/final_cce"],
+                    metrics["train/ppl"], lr, grad_norm, fmt_int(tokens),
+                )
+                run_loss = run_cce = run_final = 0.0
+                run_loss_n = run_final_n = 0.0
+                run_step_losses.clear()
+
+                if train.log_layer_gnorms:
+                    for name, param in self.raw_model.named_parameters():
+                        if param.grad is not None and param.ndim >= 2 and name.endswith("weight"):
+                            self.logger.log({f"grad/{name}": float(param.grad.norm())}, self.step)
+
+            if self.step % train.eval_every == 0:
+                metrics = self.evaluate()
+                self.history.append(metrics)
+                self.logger.log(metrics, self.step)
+                LOGGER.info(
+                    "eval %d | val_loss %.4f | val_ppl %.1f | tokens %.0f",
+                    self.step, metrics["val_loss"], metrics["val_ppl"], metrics["val_tokens"],
+                )
+                improved = metrics["val_loss"] < self.best_val
+                if improved:
+                    self.best_val = metrics["val_loss"]
+                    self.save(self.step, epoch, is_best=True)
+                self._log_generation(self.step)
+
+            if self.step % train.checkpoint_every == 0:
+                self.save(self.step, epoch)
+
+            if train.early_stop_patience > 0 and self.history:
+                recent = [m["val_loss"] for m in self.history[-train.early_stop_patience:]]
+                if len(recent) >= train.early_stop_patience and all(
+                    v > self.best_val for v in recent
+                ):
+                    LOGGER.info("Early stopping at step %d", self.step)
+                    break
+
+        pbar.close()
+        self.save(self.step, epoch)
+        return {"best_val": self.best_val, "steps": float(self.step)}
+
+
+class _DummyProgress:
+    """Minimal tqdm-compatible fallback (update/close/set_postfix)."""
+
+    def update(self, n: int = 1) -> None:
+        return None
+
+    def close(self) -> None:
+        return None
+
+    def set_postfix(self, *args, **kwargs) -> None:
+        return None
+
+    def __iter__(self):
+        return iter(())
+
+
+def tqdm_range(n: int, desc: str, **kwargs):
+    """tqdm with a safe fallback if tqdm is unavailable."""
+    try:
+        from tqdm.auto import tqdm
+        return tqdm(range(n), desc=desc, **kwargs)
+    except ImportError:  # pragma: no cover
+        return _DummyProgress()
+
+
+def run_training(
+    cfg: ExperimentConfig, tokenizer: Any, model: nn.Module,
+    train_loader: DataLoader, val_batches: list[dict[str, torch.Tensor]],
+    device: torch.device, logger: Logger, rank: int = 0, world_size: int = 1,
+) -> dict[str, float]:
+    trainer = Trainer(
+        model, tokenizer, cfg, train_loader, val_batches, device, logger, rank, world_size
+    )
+    return trainer.fit()
+
+
+# ---------------------------------------------------------------------------
+# Self-tests (no network, CPU, tiny tensors)
+# ---------------------------------------------------------------------------
+
+
+def _tiny_config(arch: str) -> ModelConfig:
+    return ModelConfig(
+        arch=arch, vocab_size=128, d_model=64, n_head=4, n_kv_head=2,
+        n_layer=2, max_seq_len=32, multiple_of=64, dropout=0.0,
+        attention_dropout=0.0, n_passes=2, max_y_steps=2, max_z_steps=1,
+        tie_embeddings=True,
+    )
+
+
+def run_self_tests() -> int:
+    """Check the invariants that are easiest to break silently.
+
+    Tests are intentionally small and deterministic: RoPE norm preservation,
+    causal future-token invariance, KV-cache/full-forward equivalence, loss
+    mask invariance, left-padding correctness, gradient flow, generation
+    shape, chat-mask construction, and answer parsing.
+    """
+    torch.manual_seed(0)
+    failures: list[str] = []
+
+    def check(name: str, fn: Callable[[], None]) -> None:
+        try:
+            fn()
+            LOGGER.info("PASS  %s", name)
+        except Exception as exc:  # noqa: BLE001 - a test runner reports all
+            LOGGER.exception("FAIL  %s: %s", name, exc)
+            failures.append(name)
+
+    def test_rope() -> None:
+        x = torch.randn(2, 5, 4, 8)
+        cos, sin = precompute_rope(8, 16, 10000.0)
+        y = apply_rope(x, cos[:5].unsqueeze(0), sin[:5].unsqueeze(0))
+        assert torch.allclose(
+            x.norm(dim=-1), y.norm(dim=-1), atol=1e-5
+        ), "RoPE changed the head-vector norm"
+
+    def test_causal() -> None:
+        for arch in ("vanilla", "simplelooped", "recursive"):
+            model = build_model(_tiny_config(arch), pad_token_id=0).eval()
+            x = torch.randint(1, 128, (1, 12))
+            changed = x.clone()
+            changed[:, 8:] = torch.randint(1, 128, (1, 4))
+            with torch.no_grad():
+                a = model(x).logits
+                b = model(changed).logits
+            assert torch.allclose(a[:, :8], b[:, :8], atol=1e-5), (
+                f"{arch}: future tokens changed past logits"
+            )
+
+    def test_cache() -> None:
+        for arch in ("vanilla", "simplelooped", "recursive"):
+            model = build_model(_tiny_config(arch), pad_token_id=0).eval()
+            x = torch.randint(1, 128, (1, 20))
+            with torch.no_grad():
+                full = model(x).logits
+                cache = KVCache()
+                _ = model(
+                    x[:, :19], attention_mask=torch.ones(1, 19),
+                    use_cache=True, cache=cache,
+                )
+                decoded = model(
+                    x[:, 19:20], attention_mask=torch.ones(1, 20),
+                    position_ids=torch.tensor([[19]]), use_cache=True, cache=cache,
+                ).logits
+            diff = (full[:, -1] - decoded[:, -1]).abs().max().item()
+            assert diff < 1e-4, f"{arch}: cache/full mismatch {diff}"
+
+    def test_loss_mask() -> None:
+        for arch in ("vanilla", "recursive"):
+            model = build_model(_tiny_config(arch), pad_token_id=0).eval()
+            x = torch.randint(1, 128, (2, 12))
+            targets = torch.randint(1, 128, (2, 12))
+            mask = torch.ones_like(targets, dtype=torch.float32)
+            mask[:, -3:] = 0.0
+            changed = targets.clone()
+            changed[:, -3:] = torch.randint(1, 128, (2, 3))
+            with torch.no_grad():
+                a = model(x, targets=targets, loss_mask=mask).loss
+                b = model(x, targets=changed, loss_mask=mask).loss
+            assert torch.allclose(a, b, atol=1e-6), (
+                f"{arch}: masked targets influenced the loss"
+            )
+
+    def test_left_padding() -> None:
+        for arch in ("vanilla", "simplelooped", "recursive"):
+            model = build_model(_tiny_config(arch), pad_token_id=0).eval()
+            x = torch.randint(1, 128, (1, 6))
+            padded = torch.cat((torch.randint(1, 128, (1, 2)), x), dim=1)
+            mask = torch.tensor([[0, 0, 1, 1, 1, 1, 1, 1]])
+            positions = torch.tensor([[0, 0, 0, 1, 2, 3, 4, 5]])
+            with torch.no_grad():
+                plain = model(x).logits
+                with_pad = model(padded, attention_mask=mask, position_ids=positions).logits
+            assert torch.allclose(plain, with_pad[:, 2:], atol=1e-4), (
+                f"{arch}: left-padding mask is incorrect"
+            )
+
+    def test_gradients() -> None:
+        model = build_model(_tiny_config("recursive"), pad_token_id=0).train()
+        x = torch.randint(1, 128, (2, 8))
+        targets = torch.randint(1, 128, (2, 8))
+        out = model(x, targets=targets)
+        assert out.loss is not None and torch.isfinite(out.loss)
+        out.loss.backward()
+        grads = [p.grad for p in model.parameters() if p.grad is not None]
+        assert grads, "no gradients were produced"
+        assert all(torch.isfinite(g).all() for g in grads), "non-finite gradient"
+
+    def test_generation() -> None:
+        model = build_model(_tiny_config("recursive"), pad_token_id=0).eval()
+        prompt = torch.tensor([[5, 6, 7, 8]])
+        out = model.generate(prompt, max_new_tokens=5, eos_id=None, temperature=0.0)
+        assert out.shape == (1, 9), f"unexpected generation shape {out.shape}"
+        no_cache = model.generate(
+            prompt, max_new_tokens=5, eos_id=None, temperature=0.0, use_cache=False,
+        )
+        assert torch.equal(out, no_cache), "cached and uncached decoding diverged"
+        out2 = model.generate(
+            prompt, max_new_tokens=3, eos_id=None, temperature=0.0,
+            num_return_sequences=2,
+        )
+        assert out2.shape == (2, 7), f"unexpected batched shape {out2.shape}"
+        with_eos = model.generate(prompt, max_new_tokens=5, eos_id=1, temperature=0.0)
+        assert with_eos.shape[0] == 1 and 4 <= with_eos.shape[1] <= 9
+
+    def test_chat_mask() -> None:
+        tokenizer = CharTokenizer()
+        messages: ChatMessages = [
+            {"role": "user", "content": "What is 2 + 2?"},
+            {"role": "assistant", "content": "The answer is 4."},
+        ]
+        ids, mask = encode_chat(messages, tokenizer)
+        assert len(ids) == len(mask)
+        assert mask[-1] == 1, "EOS must be supervised"
+        assert mask[0] == 0, "user tokens must not be supervised"
+        assert sum(mask) == len(tokenizer.encode(messages[-1]["content"])) + 1
+        batch = collate_sft([
+            (torch.tensor(ids[:-1]), torch.tensor(ids[1:]), torch.tensor(mask[1:], dtype=torch.float32)),
+        ], seq_len=len(ids) + 3, pad_id=0)
+        assert batch["targets"][0, -1].item() == -100
+        assert batch["attention_mask"][0, -1].item() == 0
+
+    def test_parsing() -> None:
+        assert math_equal("1,000", "1000")
+        assert math_equal("0.5", "1/2")
+        assert math_equal("42.", "42")
+        assert extract_choice("reasoning\n</think>\nOption 1") == 1
+        assert extract_bool("reasoning\n</think>\nNo") is False
+        low, high = wilson_interval(9, 10)
+        assert 0.0 <= low < high <= 1.0
+        assert mcnemar_test.__name__ == "mcnemar_test"
+
+    def test_repetition_penalty_rows() -> None:
+        logits = torch.tensor([[0.0, 0.0, 5.0, 4.0, 0.0], [0.0, 0.0, 5.0, 4.0, 0.0]])
+        used = torch.tensor([[0, 2], [0, 3]])
+        out = sample_next_token(logits, used, temperature=0.0, repetition_penalty=2.0)
+        assert out.squeeze(-1).tolist() == [3, 2], "repetition penalty is not row-wise"
+
+    check("RoPE preserves norms", test_rope)
+    check("causal attention ignores the future", test_causal)
+    check("KV cache equals full forward", test_cache)
+    check("loss mask excludes ignored targets", test_loss_mask)
+    check("left padding does not leak", test_left_padding)
+    check("gradients flow and are finite", test_gradients)
+    check("generation shapes", test_generation)
+    check("chat loss mask includes EOS", test_chat_mask)
+    check("answer parsing and statistics", test_parsing)
+    check("repetition penalty is per-row", test_repetition_penalty_rows)
+
+    if failures:
+        raise AssertionError(f"Self-tests failed: {failures}")
+    LOGGER.info("All %d self-tests passed", 10)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Offline smoke test (synthetic data, full train/eval/checkpoint loop)
+# ---------------------------------------------------------------------------
+
+
+def _smoke_config(phase: str, output_dir: str) -> ExperimentConfig:
+    seq_len = 64 if phase == "pretrain" else 128
+    data = DataConfig(
+        seq_len=seq_len, batch_size=2, grad_accum=2, num_workers=0,
+        shuffle_buffer=8, val_batches=1, holdout_permille=200,
+        drop_last=True, pin_memory=False,
+    )
+    model = ModelConfig(
+        arch="recursive", vocab_size=256, d_model=64, n_head=4, n_kv_head=2,
+        n_layer=2, max_seq_len=128, multiple_of=64, dropout=0.0,
+        attention_dropout=0.0, n_passes=2, max_y_steps=2, max_z_steps=1,
+    )
+    train = TrainConfig(
+        phase=phase, lr=1e-3, min_lr_ratio=0.5, warmup_ratio=0.0, steps=2,
+        log_every=1, eval_every=1, checkpoint_every=1, precision="fp32",
+        seed=0, compile=False, deterministic=False,
+    )
+    return ExperimentConfig(
+        run_name=f"smoke-{phase}", output_dir=output_dir, tokenizer_path="unused",
+        data=data, model=model, train=train, wandb_mode="disabled",
+        save_predictions=False, eval_limit=2,
+    )
+
+
+def run_smoke_tests() -> int:
+    """End-to-end offline test for pretrain and SFT phases."""
+    configure_logging()
+    tokenizer = CharTokenizer()
+    with tempfile.TemporaryDirectory(prefix="looped-smoke-") as tmp:
+        for phase in ("pretrain", "sft"):
+            cfg = _smoke_config(phase, tmp)
+            model = build_model(cfg.model, tokenizer.pad_token_id)
+            train_loader, val_batches = build_dataloaders(
+                cfg, tokenizer, rank=0, world_size=1, smoke=True
+            )
+            logger = Logger(cfg.wandb_project, cfg.run_name, "disabled", cfg.to_dict())
+            stats = run_training(
+                cfg, tokenizer, model, train_loader, val_batches,
+                torch.device("cpu"), logger,
+            )
+            ckpt_path = Path(tmp) / cfg.run_name / "last.pt"
+            assert ckpt_path.exists(), f"missing checkpoint {ckpt_path}"
+            payload = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+            for key in ("model", "optimizer", "scheduler", "step", "config"):
+                assert key in payload, f"checkpoint missing {key}"
+            out = model.generate(
+                torch.tensor([[5, 6, 7, 8]]), max_new_tokens=4, eos_id=1,
+                temperature=0.0,
+            )
+            assert out.shape[0] == 1 and out.shape[1] >= 5
+            LOGGER.info("Smoke %s passed: best_val=%.4f steps=%d", phase,
+                        stats["best_val"], int(stats["steps"]))
+    LOGGER.info("All smoke tests passed")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# CLI and entry point
+# ---------------------------------------------------------------------------
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="Looped-depth language model training, mining, and evaluation."
+    )
+    p.add_argument("command", nargs="?", default="train",
+                   choices=["train", "mine", "eval", "config", "self-test", "smoke-test"],
+                   help="action to perform (default: train)")
+    p.add_argument("--config", type=str, default=None, help="YAML/JSON experiment config")
+    p.add_argument("--arch", choices=["vanilla", "simplelooped", "recursive"], default=None)
+    p.add_argument(
+        "--phase", choices=["pretrain", "sft", "rl"], default=None,
+        help="'rl' means rejection-sampling fine-tuning (RFT/STaR), not policy gradient",
+    )
+    p.add_argument("--tokenizer", type=str, default=None, help="tokenizer.json path")
+    p.add_argument("--eos-token", type=str, default=None,
+                   help="EOS token string (needed if it cannot be inferred)")
+    p.add_argument("--pad-token", type=str, default=None,
+                   help="pad token string (default: reuse EOS)")
+    p.add_argument("--checkpoint", type=str, default=None, help="checkpoint for init/eval/mine")
+    p.add_argument("--init-checkpoint", dest="init_checkpoint", type=str, default=None)
+    p.add_argument("--output-dir", type=str, default=None)
+    p.add_argument("--run-name", type=str, default=None)
+    p.add_argument("--steps", type=int, default=None)
+    p.add_argument("--batch-size", type=int, default=None)
+    p.add_argument("--seq-len", type=int, default=None)
+    p.add_argument("--grad-accum", type=int, default=None)
+    p.add_argument("--device", type=str, default=None, help="auto, cpu, cuda, cuda:1, mps")
+    p.add_argument("--precision", choices=["fp32", "fp16", "bf16"], default=None)
+    p.add_argument("--seed", type=int, default=None)
+    p.add_argument("--resume", action="store_true", help="resume the latest checkpoint")
+    p.add_argument("--compile", action="store_true", help="enable torch.compile")
+    p.add_argument("--no-compile", action="store_true")
+    p.add_argument("--deterministic", action="store_true")
+    p.add_argument("--no-wandb", action="store_true")
+    p.add_argument("--wandb-mode", choices=["online", "offline", "disabled"], default=None)
+    p.add_argument("--wandb-project", type=str, default=None)
+    p.add_argument("--eval-benchmarks", nargs="+", default=None)
+    p.add_argument("--eval-limit", type=int, default=None)
+    p.add_argument("--mine-limit", type=int, default=None)
+    p.add_argument("--mine-samples", type=int, default=None)
+    p.add_argument("--self-test", action="store_true", help="run CPU invariant tests and exit")
+    p.add_argument("--smoke-test", action="store_true", help="run an offline end-to-end test and exit")
+    p.add_argument("--verbose", action="store_true")
+    return p
+
+
+def load_experiment(args: argparse.Namespace) -> ExperimentConfig:
+    """Load a config file, then apply explicit CLI overrides."""
+    if args.config:
+        cfg = ExperimentConfig.from_file(args.config)
+    else:
+        cfg = ExperimentConfig()
+
+    if args.phase:
+        # --phase supplies phase-appropriate defaults, but explicit keys from a
+        # config file always win.  Without a config, this is just a preset.
+        explicit = {
+            name: getattr(cfg.train, name) for name in cfg.train.model_fields_set
+        }
+        base = TrainConfig.for_phase(args.phase)
+        cfg.train = base.model_copy(update=explicit) if explicit else base
+        cfg.train.phase = args.phase
+        if args.phase in {"sft", "rl"} and args.config:
+            # A pretraining config often sets lr/steps explicitly.  Keeping
+            # them is the documented merge rule, but at fine-tuning time the
+            # pretraining LR and horizon are rarely what the user intends.
+            if "lr" in explicit and explicit["lr"] > 1e-4 and args.phase == "sft":
+                LOGGER.warning(
+                    "phase=sft keeps the config's lr=%g (explicit config keys win); "
+                    "SFT commonly uses 1e-5 to 1e-4. Use a phase-specific config.",
+                    explicit["lr"],
+                )
+            if ("steps" in explicit and args.steps is None
+                    and explicit["steps"] > 10 * TrainConfig.for_phase(args.phase).steps):
+                LOGGER.warning(
+                    "phase=%s keeps the config's steps=%d (phase default is %d); "
+                    "check that this is the intended fine-tuning horizon.",
+                    args.phase, explicit["steps"],
+                    TrainConfig.for_phase(args.phase).steps,
+                )
+    if args.arch:
+        # model_copy(update=...) skips validation; revalidate so that e.g.
+        # use_act on a vanilla model is rejected before building anything.
+        cfg.model = ModelConfig.model_validate(
+            {**cfg.model.model_dump(), "arch": args.arch}
+        )
+    if args.tokenizer:
+        cfg.tokenizer_path = args.tokenizer
+    if args.eos_token:
+        cfg.tokenizer_eos_token = args.eos_token
+    if args.pad_token:
+        cfg.tokenizer_pad_token = args.pad_token
+    if args.checkpoint:
+        cfg.init_checkpoint = args.checkpoint
+    if args.init_checkpoint:
+        cfg.init_checkpoint = args.init_checkpoint
+    if args.output_dir:
+        cfg.output_dir = args.output_dir
+    if args.run_name:
+        cfg.run_name = args.run_name
+    if args.steps is not None:
+        cfg.train.steps = args.steps
+    if args.batch_size is not None:
+        cfg.data.batch_size = args.batch_size
+    if args.seq_len is not None:
+        cfg.data.seq_len = args.seq_len
+    if args.grad_accum is not None:
+        cfg.data.grad_accum = args.grad_accum
+    if args.precision:
+        cfg.train.precision = args.precision
+    if args.seed is not None:
+        cfg.train.seed = args.seed
+    if args.resume:
+        cfg.train.resume = True
+    if args.compile:
+        cfg.train.compile = True
+    if args.no_compile:
+        cfg.train.compile = False
+    if args.deterministic:
+        cfg.train.deterministic = True
+    if args.no_wandb:
+        cfg.wandb_mode = "disabled"
+    if args.wandb_mode:
+        cfg.wandb_mode = args.wandb_mode
+    if args.wandb_project:
+        cfg.wandb_project = args.wandb_project
+    if args.eval_limit is not None:
+        cfg.eval_limit = args.eval_limit
+    if args.mine_limit is not None:
+        cfg.mine_limit = args.mine_limit
+    if args.mine_samples is not None:
+        cfg.mine_samples_per_prompt = args.mine_samples
+
+    if cfg.model.max_seq_len < cfg.data.seq_len:
+        cfg.model.max_seq_len = cfg.data.seq_len
+    # Re-validate after all direct assignments so CLI values obey the same
+    # constraints as file values (e.g. --batch-size 0 must fail here).
+    return ExperimentConfig.model_validate(cfg.to_dict())
+
+
+def load_model_weights(model: nn.Module, path: str | Path) -> None:
+    """Load a checkpoint's model weights only (for eval or mining).
+
+    Optimizer/scheduler state is intentionally ignored.  Vocabulary rows are
+    copied when the tokenizer changed, with a warning; all other shape
+    mismatches raise a descriptive error instead of silently reinitializing.
+    """
+    path = Path(path)
+    if not path.exists():
+        raise FileNotFoundError(f"Checkpoint not found: {path}")
+    try:
+        payload = torch.load(path, map_location="cpu", weights_only=True)
+    except TypeError:  # PyTorch < 2.6
+        payload = torch.load(path, map_location="cpu")
+    except Exception as exc:
+        raise RuntimeError(
+            f"Could not load {path} safely ({exc}); only load trusted checkpoints"
+        ) from exc
+
+    state = payload.get("model", payload.get("model_state_dict", payload)) if isinstance(payload, dict) else payload
+    if not isinstance(state, dict):
+        raise ValueError(f"Checkpoint {path} does not contain a state dict")
+    state = {
+        k.replace("_orig_mod.", "").replace("module.", ""): v for k, v in state.items()
+    }
+    raw = unwrap_model(model)
+    saved_cfg = payload.get("config") if isinstance(payload, dict) else None
+    saved = saved_cfg.get("model", {}) if isinstance(saved_cfg, dict) else {}
+    if saved.get("arch") and saved["arch"] != getattr(raw.config, "arch", None):
+        LOGGER.warning(
+            "Checkpoint arch=%s but model arch=%s; loading may be incomplete",
+            saved["arch"], getattr(raw.config, "arch", None),
+        )
+
+    if "embed.weight" in state:
+        old_rows = state["embed.weight"].shape[0]
+        new_rows = raw.embed.weight.shape[0]
+        if old_rows != new_rows:
+            LOGGER.warning("Resizing embeddings from %d to %d rows", old_rows, new_rows)
+            kept = min(old_rows, new_rows)
+            with torch.no_grad():
+                raw.embed.weight[:kept].copy_(state["embed.weight"][:kept])
+                if raw.embed.padding_idx is not None:
+                    raw.embed.weight[raw.embed.padding_idx].zero_()
+            # Keep a correctly shaped tensor in the state dict: dropping the
+            # key would make load_state_dict report the (already copied)
+            # embedding as missing.
+            state["embed.weight"] = raw.embed.weight.detach().cpu()
+            head = getattr(raw, "lm_head", None)
+            if head is not None and "lm_head.weight" in state:
+                with torch.no_grad():
+                    head.weight[:kept].copy_(state["lm_head.weight"][:kept])
+                state["lm_head.weight"] = head.weight.detach().cpu()
+
+    load_state_strict(raw, state, path)
+    LOGGER.info("Loaded weights from %s", path)
+
+
+def load_state_strict(model: nn.Module, state: dict[str, torch.Tensor], source: str | Path) -> None:
+    """Load weights, but fail on structural mismatches.
+
+    ``strict=False`` is appropriate for optional components (a halting head
+    added or removed between phases) but not for transformer blocks: silently
+    leaving a block randomly initialized produces a broken model that still
+    trains and looks plausible.  Shape-critical mismatches are errors.
+    """
+    raw = unwrap_model(model)
+    state = dict(state)
+    if not hasattr(raw, "halt_head"):
+        state = {k: v for k, v in state.items() if not k.startswith("halt_head.")}
+    if getattr(raw, "lm_head", None) is None:
+        state.pop("lm_head.weight", None)
+
+    missing, unexpected = raw.load_state_dict(state, strict=False)
+    fatal_missing = [k for k in missing if not k.startswith("halt_head.")]
+    if fatal_missing:
+        raise RuntimeError(
+            f"{source} is missing required weights: {fatal_missing[:8]}. "
+            "Build the model with the checkpoint's architecture (the CLI does "
+            "this automatically when --config is omitted)."
+        )
+    if missing:
+        LOGGER.warning(
+            "Halting head not present in %s; it starts at its neutral init", source
+        )
+    if unexpected:
+        raise RuntimeError(
+            f"{source} contains weights this model does not use: {unexpected[:8]}. "
+            "Check arch/d_model/n_layer/tie_embeddings."
+        )
+
+
+def checkpoint_saved_config(path: str | Path) -> dict[str, Any]:
+    """Return the ``config`` block stored in a checkpoint, if any.
+
+    Eval and mining must rebuild exactly the architecture that produced the
+    weights.  Rather than asking the user to retype it, read it back from the
+    checkpoint when no explicit --config was supplied.
+    """
+    try:
+        payload = torch.load(Path(path), map_location="cpu", weights_only=True)
+    except TypeError:  # PyTorch < 2.6
+        payload = torch.load(Path(path), map_location="cpu")
+    if isinstance(payload, dict):
+        saved = payload.get("config")
+        if isinstance(saved, dict):
+            return saved
+    return {}
+
+
+def resolve_checkpoint(cfg: ExperimentConfig) -> Path:
+    candidates = [
+        Path(cfg.init_checkpoint) if cfg.init_checkpoint else None,
+        Path(cfg.output_dir) / cfg.run_name / "best.pt",
+        Path(cfg.output_dir) / cfg.run_name / "last.pt",
+    ]
+    for candidate in candidates:
+        if candidate is not None and candidate.exists():
+            return candidate
+    raise FileNotFoundError(
+        "No checkpoint found. Pass --checkpoint PATH or train a model first; "
+        f"looked in {cfg.output_dir / cfg.run_name}."
+    )
+
+
+def init_distributed() -> tuple[int, int, int, Any]:
+    world = int(os.environ.get("WORLD_SIZE", "1"))
+    if world <= 1:
+        return 0, 1, 0, None
+    import torch.distributed as dist
+
+    if not dist.is_available():
+        raise RuntimeError("torch.distributed is unavailable; install a distributed build")
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    if torch.cuda.is_available():
+        torch.cuda.set_device(local_rank)
+        backend = "nccl"
+    else:
+        backend = "gloo"
+    dist.init_process_group(backend=backend)
+    return dist.get_rank(), dist.get_world_size(), local_rank, dist
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entry point.  No work happens at import time."""
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    configure_logging(args.verbose)
+
+    if args.self_test or args.command == "self-test":
+        return run_self_tests()
+    if args.smoke_test or args.command == "smoke-test":
+        return run_smoke_tests()
+
+    cfg = load_experiment(args)
+    if args.command == "config":
+        print(json.dumps(cfg.to_dict(), indent=2))
+        return 0
+
+    # For eval/mine, rebuild the checkpoint's architecture unless the user
+    # supplied an explicit config that intentionally overrides it.
+    checkpoint: Path | None = None
+    if args.command in {"eval", "mine"}:
+        checkpoint = resolve_checkpoint(cfg)
+        saved = checkpoint_saved_config(checkpoint)
+        if args.config is None and saved.get("model"):
+            cfg.model = ModelConfig.model_validate(saved["model"])
+            LOGGER.info("Using the model config saved in %s", checkpoint)
+        saved_tokenizer = saved.get("tokenizer_path")
+        if (not args.tokenizer and isinstance(saved_tokenizer, str)
+                and Path(saved_tokenizer).exists()):
+            cfg.tokenizer_path = saved_tokenizer
+        if not args.eos_token and isinstance(saved.get("tokenizer_eos_token"), str):
+            cfg.tokenizer_eos_token = saved["tokenizer_eos_token"]
+        if not args.pad_token and isinstance(saved.get("tokenizer_pad_token"), str):
+            cfg.tokenizer_pad_token = saved["tokenizer_pad_token"]
+
+    # Phase transitions: rebuild the pretrained architecture before loading,
+    # or fail loudly if an explicitly supplied config contradicts it.
+    if args.command == "train" and cfg.init_checkpoint:
+        init_path = Path(cfg.init_checkpoint)
+        if init_path.exists():
+            saved = checkpoint_saved_config(init_path)
+            if saved.get("model"):
+                saved_model = ModelConfig.model_validate(saved["model"])
+                if args.config is None:
+                    saved_model = saved_model.model_copy(update={
+                        "max_seq_len": max(saved_model.max_seq_len, cfg.data.seq_len)
+                    })
+                    cfg.model = saved_model
+                    LOGGER.info("Using the model config saved in %s", init_path)
+                else:
+                    structural = (
+                        "arch", "d_model", "n_head", "n_kv_head", "n_layer",
+                        "multiple_of", "tie_embeddings", "attention_type",
+                    )
+                    mismatch = {
+                        f: (getattr(cfg.model, f), getattr(saved_model, f))
+                        for f in structural
+                        if getattr(cfg.model, f) != getattr(saved_model, f)
+                    }
+                    if mismatch:
+                        raise ValueError(
+                            "Config and --init-checkpoint disagree on structural "
+                            f"fields (config, checkpoint): {mismatch}. Remove "
+                            "those overrides or start from scratch."
+                        )
+                    if cfg.model.vocab_size < saved_model.vocab_size:
+                        raise ValueError(
+                            f"Config vocab_size={cfg.model.vocab_size} is smaller "
+                            f"than the checkpoint's {saved_model.vocab_size}; "
+                            "embeddings would lose rows."
+                        )
+                    for name in ("max_y_steps", "max_z_steps", "n_passes", "use_act"):
+                        if getattr(cfg.model, name) != getattr(saved_model, name):
+                            LOGGER.warning(
+                                "Changing %s from %s (checkpoint) to %s (config)",
+                                name, getattr(saved_model, name),
+                                getattr(cfg.model, name),
+                            )
+            saved_tokenizer = saved.get("tokenizer_path")
+            if (args.config is None and not args.tokenizer
+                    and isinstance(saved_tokenizer, str)
+                    and Path(saved_tokenizer).exists()):
+                cfg.tokenizer_path = saved_tokenizer
+            if (args.config is None and not args.eos_token
+                    and isinstance(saved.get("tokenizer_eos_token"), str)):
+                cfg.tokenizer_eos_token = saved["tokenizer_eos_token"]
+            if (args.config is None and not args.pad_token
+                    and isinstance(saved.get("tokenizer_pad_token"), str)):
+                cfg.tokenizer_pad_token = saved["tokenizer_pad_token"]
+
+    set_seed(cfg.train.seed, cfg.train.deterministic)
+    configure_backends(cfg.train.tf32)
+    rank, world_size, local_rank, dist = init_distributed()
+    if args.device:
+        device = resolve_device(args.device)
+    elif torch.cuda.is_available():
+        device = torch.device("cuda", local_rank if world_size > 1 else 0)
+    else:
+        device = resolve_device("auto")
+    if rank == 0:
+        LOGGER.info("device=%s rank=%d world=%d", device, rank, world_size)
+        print_compute_report(cfg.model)
+
+    tokenizer = load_tokenizer(
+        cfg.tokenizer_path,
+        eos_token=cfg.tokenizer_eos_token,
+        pad_token=cfg.tokenizer_pad_token,
+    )
+    if len(tokenizer) > cfg.model.vocab_size:
+        raise ValueError(
+            f"Tokenizer has {len(tokenizer)} tokens but model.vocab_size="
+            f"{cfg.model.vocab_size}; increase it (the checkpoint vocabulary must match)."
+        )
+    pad_id = int(tokenizer.pad_token_id)
+    if not 0 <= pad_id < cfg.model.vocab_size:
+        raise ValueError("Tokenizer pad id is outside the model vocabulary")
+
+    model: nn.Module = build_model(cfg.model, pad_id)
+    if cfg.train.compile and hasattr(torch, "compile"):
+        LOGGER.info("Compiling the model (first steps will be slow)")
+        model = torch.compile(model)
+    model = model.to(device)
+    if world_size > 1:
+        from torch.nn.parallel import DistributedDataParallel as DDP
+
+        model = DDP(
+            model,
+            device_ids=[device.index] if device.type == "cuda" else None,
+            output_device=device.index if device.type == "cuda" else None,
+        )
+
+    try:
+        if args.command == "train":
+            out_dir = Path(cfg.output_dir) / cfg.run_name
+            out_dir.mkdir(parents=True, exist_ok=True)
+            if rank == 0:
+                (out_dir / "config.json").write_text(
+                    json.dumps(cfg.to_dict(), indent=2), encoding="utf-8"
+                )
+            train_loader, val_batches = build_dataloaders(
+                cfg, tokenizer, rank=rank, world_size=world_size
+            )
+            logger = Logger(
+                cfg.wandb_project, cfg.run_name,
+                cfg.wandb_mode if rank == 0 else "disabled",
+                cfg.to_dict(), job_type=cfg.train.phase,
+            )
+            try:
+                stats = run_training(
+                    cfg, tokenizer, model, train_loader, val_batches,
+                    device, logger, rank, world_size,
+                )
+                if rank == 0:
+                    LOGGER.info("Training finished: %s", stats)
+            finally:
+                logger.finish()
+            return 0
+
+        if world_size > 1:
+            raise RuntimeError("mine/eval must run on a single process (not torchrun)")
+        assert checkpoint is not None
+        load_model_weights(model, checkpoint)
+
+        if args.command == "mine":
+            stats = mine_rejection_samples(model, tokenizer, cfg, device)
+            print(json.dumps(stats, indent=2))
+            return 0
+
+        if args.command == "eval":
+            results = run_evaluation(
+                cfg, model, tokenizer, device, names=args.eval_benchmarks
+            )
+            print(json.dumps(results, indent=2))
+            return 0
+
+        parser.error(f"Unknown command: {args.command}")
+        return 2
+    finally:
+        if dist is not None:
+            dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

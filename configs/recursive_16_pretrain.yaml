@@ -1,0 +1,77 @@
+# Example configuration for the recursive (two-timescale) model.
+# Load with:  python thesis_recursive_16_pretrain_v2.py train --config configs/recursive_16_pretrain.yaml
+run_name: recursive-16-pretrain
+output_dir: runs
+tokenizer_path: modern_reasoning_tokenizer.json
+# tokenizer_eos_token: "<|endoftext|>"   # only if EOS inference fails
+# tokenizer_pad_token: null              # default: reuse EOS
+
+data:
+  seq_len: 512
+  batch_size: 8
+  grad_accum: 8
+  num_workers: 4   # Windows spawn falls back to 0 for streaming datasets
+  shuffle_buffer: 500
+  val_batches: 20
+  holdout_permille: 10
+  drop_last: true
+
+model:
+  arch: recursive
+  vocab_size: 16384
+  d_model: 512
+  n_head: 8
+  n_kv_head: 2
+  n_layer: 8
+  max_seq_len: 512
+  multiple_of: 128
+  dropout: 0.0
+  attention_dropout: 0.0
+  rope_theta: 10000.0
+  tie_embeddings: true
+  attention_type: gqa
+  max_y_steps: 4
+  max_z_steps: 3
+  use_act: false
+  deep_supervision: uniform
+  truncate_recurrence: false
+  gradient_checkpointing: false
+
+train:
+  phase: pretrain
+  lr: 0.0004
+  min_lr_ratio: 0.2
+  warmup_ratio: 0.05
+  steps: 50000
+  log_every: 50
+  eval_every: 500
+  checkpoint_every: 500
+  keep_last_n: 3
+  seed: 1026
+  precision: bf16
+  compile: false
+  deterministic: false
+  tf32: true
+  grad_clip: 1.0
+  weight_decay: 0.1
+  beta1: 0.9
+  beta2: 0.95
+  adam_eps: 0.00000001
+  label_smoothing: 0.0
+  z_loss: 0.0
+  early_stop_patience: 0
+  resume: false
+  reset_optimizer: false
+
+wandb_project: looped-depth-lm
+wandb_mode: disabled
+eval_limit: null
+save_predictions: true
+eval_temperature: 0.0
+
+mined_data_path: data/mined_gsm8k.jsonl
+mined_weight: 0.5
+mine_limit: 1000
+mine_samples_per_prompt: 4
+mine_temperature: 0.7
+mine_top_p: 0.9
