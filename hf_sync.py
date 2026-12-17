@@ -5,6 +5,13 @@ The Hub is used only as artifact storage: a private Dataset repo such as
 ``<username>/thesis-runs`` mirrors ``<runs_dir>/<run_name>/``.  Code and configs
 stay in git; checkpoints stay out of git.
 
+The training script can upload directly per checkpoint when enabled with
+``train.hf_upload=true`` plus ``train.hf_repo_id`` (or CLI
+``--hf-upload --hf-repo USER/thesis-runs``; default off, override with
+``--no-hf-upload``).  This helper remains useful for creating the repo,
+pulling/restoring runs for --resume, and manual ``push`` or periodic ``watch``
+sync when built-in upload is off.
+
 Authentication comes from ``HF_TOKEN`` in the environment (or an existing
 ``huggingface-cli login`` / ``hf auth login`` session).  Use a token with write
 access for ``push``/``watch``/``init`` and read access for ``pull``.

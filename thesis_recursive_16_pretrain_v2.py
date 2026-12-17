@@ -417,6 +417,12 @@ class TrainConfig(BaseModel):
     resume: bool = False
     reset_optimizer: bool = False
     log_layer_gnorms: bool = False
+    # Optional checkpoint backup to a Hugging Face Hub dataset repo.  Off by
+    # default; enable with train.hf_upload=true (plus train.hf_repo_id) or the
+    # --hf-upload/--hf-repo CLI flags.  Requires huggingface_hub and HF_TOKEN
+    # (or a stored `hf auth login`) with write access.
+    hf_upload: bool = False
+    hf_repo_id: str | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -3298,6 +3304,62 @@ def unwrap_model(model: nn.Module) -> nn.Module:
     return raw
 
 
+def upload_checkpoints_to_hf(
+    repo_id: str,
+    run_name: str,
+    folder: str | Path,
+    filenames: Sequence[str],
+    step: int,
+    *,
+    api: Any | None = None,
+) -> bool:
+    """Best-effort upload of just-written checkpoint files to a Hub dataset.
+
+    Only the named files are included in the commit, under
+    ``<repo_id>/<run_name>/``.  Any import, auth, or network error is logged as
+    a warning and returns ``False`` so a storage failure cannot abort training.
+    ``api`` is injectable for the offline self-tests.
+    """
+    files = list(filenames)
+    if not files:
+        return False
+    if api is None:
+        try:
+            from huggingface_hub import HfApi
+        except ImportError as exc:
+            LOGGER.warning(
+                "HF checkpoint upload skipped: huggingface_hub is not installed (%s)",
+                exc,
+            )
+            return False
+        try:
+            api = HfApi(token=os.environ.get("HF_TOKEN") or None)
+        except Exception as exc:
+            LOGGER.warning("HF checkpoint upload skipped: %s", exc)
+            return False
+    try:
+        api.upload_folder(
+            folder_path=str(folder),
+            repo_id=repo_id,
+            repo_type="dataset",
+            path_in_repo=run_name,
+            allow_patterns=files,
+            commit_message=f"Checkpoint {run_name} step {step}",
+        )
+    except Exception as exc:
+        LOGGER.warning(
+            "HF checkpoint upload failed at step %d (training continues): %s",
+            step,
+            exc,
+        )
+        return False
+    LOGGER.info(
+        "Uploaded %s to Hugging Face dataset %s/%s",
+        ", ".join(files), repo_id, run_name,
+    )
+    return True
+
+
 def _reduce_sum_scalar(value: float, device: torch.device, world_size: int) -> float:
     """All-reduce a Python scalar sum when running under torch.distributed."""
     if (
@@ -3464,6 +3526,24 @@ class Trainer:
             state["lm_head.weight"] = head.weight.detach().cpu()
         return state
 
+    def _upload_checkpoint(self, out: Path, filenames: list[str], step: int) -> None:
+        train = self.cfg.train
+        if self.rank != 0 or not train.hf_upload:
+            return
+        if not train.hf_repo_id:
+            LOGGER.warning(
+                "train.hf_upload=true but train.hf_repo_id is empty; skipping upload at step %d",
+                step,
+            )
+            return
+        upload_checkpoints_to_hf(
+            repo_id=train.hf_repo_id,
+            run_name=self.cfg.run_name,
+            folder=out,
+            filenames=filenames,
+            step=step,
+        )
+
     def save(self, step: int, epoch: int = 0, is_best: bool = False) -> None:
         if self.rank != 0:
             return
@@ -3481,14 +3561,19 @@ class Trainer:
             "rng": get_rng_state(),
             "tokenizer_sha256": sha256_file(self.cfg.tokenizer_path),
         }
+        written = ["last.pt", "config.json"]
         atomic_torch_save(payload, out / "last.pt")
         if is_best:
             atomic_torch_save(payload, out / "best.pt")
+            written.append("best.pt")
         if step % self.cfg.train.checkpoint_every == 0:
-            atomic_torch_save(payload, out / f"step_{step:07d}.pt")
+            step_file = f"step_{step:07d}.pt"
+            atomic_torch_save(payload, out / step_file)
+            written.append(step_file)
             checkpoints = sorted(out.glob("step_*.pt"))
             for old in checkpoints[: max(0, len(checkpoints) - self.cfg.train.keep_last_n)]:
                 old.unlink(missing_ok=True)
+        self._upload_checkpoint(out, written, step)
 
     def load(self, path: str | Path, reset_optimizer: bool = False) -> int:
         path = Path(path)
@@ -4159,6 +4244,115 @@ def run_self_tests() -> int:
         assert TrainConfig.for_phase("sft").reset_optimizer is False
         assert TrainConfig.for_phase("sft").lr < TrainConfig.for_phase("pretrain").lr
 
+    def test_hf_upload() -> None:
+        parser = build_arg_parser()
+        cfg = load_experiment(parser.parse_args(
+            ["train", "--hf-upload", "--hf-repo", "user/thesis-runs"]
+        ))
+        assert cfg.train.hf_upload is True
+        assert cfg.train.hf_repo_id == "user/thesis-runs"
+        cfg = load_experiment(parser.parse_args(["train"]))
+        assert cfg.train.hf_upload is False
+        with tempfile.TemporaryDirectory(prefix="hf-cfg-") as tmp:
+            base = ExperimentConfig(
+                output_dir=tmp,
+                train=TrainConfig(hf_upload=True, hf_repo_id="user/thesis-runs"),
+            )
+            path = Path(tmp) / "cfg.json"
+            path.write_text(json.dumps(base.to_dict()), encoding="utf-8")
+            cfg = load_experiment(parser.parse_args(["train", "--config", str(path)]))
+            assert cfg.train.hf_upload is True
+            cfg = load_experiment(parser.parse_args([
+                "train", "--config", str(path), "--no-hf-upload",
+            ]))
+            assert cfg.train.hf_upload is False
+            # A config that enables uploads can get its destination from the CLI.
+            no_repo = ExperimentConfig(
+                output_dir=tmp, train=TrainConfig(hf_upload=True),
+            )
+            path2 = Path(tmp) / "cfg_norepo.json"
+            path2.write_text(json.dumps(no_repo.to_dict()), encoding="utf-8")
+            cfg = load_experiment(parser.parse_args([
+                "train", "--config", str(path2), "--hf-repo", "user/thesis-runs",
+            ]))
+            assert cfg.train.hf_upload is True
+            assert cfg.train.hf_repo_id == "user/thesis-runs"
+        try:
+            load_experiment(parser.parse_args(["train", "--hf-upload"]))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("hf_upload without hf_repo_id should be rejected")
+
+        class FakeApi:
+            def __init__(self) -> None:
+                self.kwargs: dict[str, Any] | None = None
+
+            def upload_folder(self, **kwargs: Any) -> None:
+                self.kwargs = kwargs
+
+        api = FakeApi()
+        assert upload_checkpoints_to_hf(
+            "user/thesis-runs", "main", "runs/main",
+            ["last.pt", "step_0000001.pt", "config.json"], 1, api=api,
+        )
+        assert api.kwargs is not None
+        assert api.kwargs["repo_type"] == "dataset"
+        assert api.kwargs["path_in_repo"] == "main"
+        assert api.kwargs["allow_patterns"] == [
+            "last.pt", "step_0000001.pt", "config.json",
+        ]
+
+        class BadApi:
+            def upload_folder(self, **kwargs: Any) -> None:
+                raise RuntimeError("offline")
+
+        assert upload_checkpoints_to_hf(
+            "user/thesis-runs", "main", "runs/main", ["last.pt"], 1, api=BadApi(),
+        ) is False
+
+        # save() must upload exactly the files it wrote for this save call.
+        class StubModel(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.w = nn.Parameter(torch.zeros(1))
+
+        class StubState:
+            def state_dict(self) -> dict[str, Any]:
+                return {}
+
+        with tempfile.TemporaryDirectory(prefix="hf-save-") as tmp:
+            tok = Path(tmp) / "tok.json"
+            tok.write_text("{}", encoding="utf-8")
+            save_cfg = ExperimentConfig(
+                run_name="r", output_dir=tmp, tokenizer_path=str(tok),
+                train=TrainConfig(
+                    hf_upload=True, hf_repo_id="user/thesis-runs",
+                    checkpoint_every=2, keep_last_n=1, steps=2,
+                ),
+            )
+            trainer = object.__new__(Trainer)
+            trainer.rank = 0
+            trainer.cfg = save_cfg
+            trainer.raw_model = StubModel()
+            trainer.optimizer = StubState()
+            trainer.scheduler = StubState()
+            trainer.scaler = StubState()
+            trainer.best_val = float("inf")
+            seen: list[tuple[int, list[str]]] = []
+            trainer._upload_checkpoint = (
+                lambda out, files, step: seen.append((step, list(files)))
+            )
+            trainer.save(2)
+            assert seen[-1][0] == 2
+            assert "last.pt" in seen[-1][1]
+            assert "step_0000002.pt" in seen[-1][1]
+            assert "best.pt" not in seen[-1][1]
+            assert (Path(tmp) / "r" / "step_0000002.pt").exists()
+            trainer.save(3, is_best=True)
+            assert "best.pt" in seen[-1][1]
+            assert "step_0000003.pt" not in seen[-1][1]
+
     check("RoPE preserves norms", test_rope)
     check("causal attention ignores the future", test_causal)
     check("KV cache equals full forward", test_cache)
@@ -4175,10 +4369,11 @@ def run_self_tests() -> int:
     check("evaluation coverage accounting", test_eval_accounting)
     check("repetition penalty is per-row", test_repetition_penalty_rows)
     check("phase presets preserve SFT resume state", test_phase_presets)
+    check("optional HF checkpoint upload config and helper", test_hf_upload)
 
     if failures:
         raise AssertionError(f"Self-tests failed: {failures}")
-    LOGGER.info("All %d self-tests passed", 16)
+    LOGGER.info("All %d self-tests passed", 17)
     return 0
 
 
@@ -4307,6 +4502,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--precision", choices=["fp32", "fp16", "bf16"], default=None)
     p.add_argument("--seed", type=int, default=None)
     p.add_argument("--resume", action="store_true", help="resume the latest checkpoint")
+    hf_group = p.add_mutually_exclusive_group()
+    hf_group.add_argument(
+        "--hf-upload", dest="hf_upload", action="store_true", default=None,
+        help="automatically upload each saved checkpoint to a Hugging Face "
+             "dataset repo (requires --hf-repo or train.hf_repo_id, plus a "
+             "write HF_TOKEN)",
+    )
+    hf_group.add_argument(
+        "--no-hf-upload", dest="hf_upload", action="store_false", default=None,
+        help="disable Hugging Face checkpoint uploads even if enabled in the config",
+    )
+    p.add_argument(
+        "--hf-repo", type=str, default=None,
+        help="Hugging Face dataset repo id for checkpoint uploads, e.g. USER/thesis-runs",
+    )
     p.add_argument("--compile", action="store_true", help="enable torch.compile")
     p.add_argument("--no-compile", action="store_true")
     p.add_argument("--deterministic", action="store_true")
@@ -4391,6 +4601,10 @@ def load_experiment(args: argparse.Namespace) -> ExperimentConfig:
         cfg.train.seed = args.seed
     if args.resume:
         cfg.train.resume = True
+    if getattr(args, "hf_upload", None) is not None:
+        cfg.train.hf_upload = bool(args.hf_upload)
+    if getattr(args, "hf_repo", None):
+        cfg.train.hf_repo_id = args.hf_repo
     if args.compile:
         cfg.train.compile = True
     if args.no_compile:
@@ -4414,7 +4628,15 @@ def load_experiment(args: argparse.Namespace) -> ExperimentConfig:
         cfg.model.max_seq_len = cfg.data.seq_len
     # Re-validate after all direct assignments so CLI values obey the same
     # constraints as file values (e.g. --batch-size 0 must fail here).
-    return ExperimentConfig.model_validate(cfg.to_dict())
+    cfg = ExperimentConfig.model_validate(cfg.to_dict())
+    # Checked after CLI overrides so a config can enable hf_upload while
+    # --hf-repo supplies the destination on the command line.
+    if cfg.train.hf_upload and not (cfg.train.hf_repo_id or "").strip():
+        raise ValueError(
+            "train.hf_upload=true requires train.hf_repo_id "
+            "(pass --hf-repo USER/thesis-runs or set train.hf_repo_id in the config)"
+        )
+    return cfg
 
 
 def load_model_weights(model: nn.Module, path: str | Path) -> None:

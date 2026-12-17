@@ -277,6 +277,29 @@ python thesis_recursive_16_pretrain_v2.py train \
 The periodic `last.pt` checkpoint is the resume anchor; `best.pt` and
 `step_*.pt` are for evaluation/archival.
 
+### Optional Hugging Face checkpoint upload
+
+Checkpoint upload is **off by default**. Enable it per run with
+`--hf-upload --hf-repo USER/thesis-runs`, or with:
+
+```yaml
+train:
+  hf_upload: true
+  hf_repo_id: USER/thesis-runs
+```
+
+Use `--no-hf-upload` to disable it even when a config enables it. When active,
+rank 0 uploads the files just written after every local `Trainer.save` call:
+`last.pt` and `config.json`, `best.pt` on a validation improvement, and
+`step_<step>.pt` every `checkpoint_every` steps, under
+`<repo_id>/<run_name>/` in a Hugging Face Dataset repo. It requires
+`pip install huggingface_hub`, a write token in `HF_TOKEN` (or `hf auth login`),
+and an existing repo (`python hf_sync.py init --repo-id USER/thesis-runs`).
+Uploads are synchronous and non-fatal: failures log a warning and training
+continues locally. `hf_sync.py pull` restores the same layout for `--resume` in
+a new session. See `THESIS_EXPERIMENT_PLAN.md` Section 2b for the full workflow,
+including the option to sync via `hf_sync.py watch` instead.
+
 ## Jupyter
 
 From a notebook in this directory:
