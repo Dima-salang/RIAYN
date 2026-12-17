@@ -1,0 +1,51 @@
+# Tokenizer training config for train_tokenizer.py.
+#
+# Use with:
+#   python train_tokenizer.py train --config configs/tokenizer.yaml
+#
+# Any explicit CLI flag overrides the value loaded from this file, e.g.:
+#   python train_tokenizer.py train --config configs/tokenizer.yaml \
+#       --max-chars 5000000 --wandb --wandb-run-name tokenizer-debug
+#
+# Keys are the long CLI flag names with '-' replaced by '_', except that the
+# negated flags use positive names:
+#   split_digits: true    (CLI: --no-split-digits sets it false)
+#   decontaminate: true   (CLI: --no-decontaminate sets it false)
+# Unknown keys and wrong types are rejected.  Do not store a W&B API token
+# here; set WANDB_API_KEY in the environment or pass --wandb-token on the CLI.
+
+# Output tokenizer file (and <out>.meta.json alongside it)
+out: modern_reasoning_tokenizer.json
+vocab_size: 16384
+
+# Corpus: thesis mixture (needs --thesis-module), or explicit local files/dirs.
+thesis_module: thesis_recursive_16_pretrain_v2.py
+corpus: null              # e.g. [./my_texts] to train on local text only
+glob: "*"                 # file pattern when --corpus contains directories
+
+# Corpus size and sampling
+max_chars: 200000000
+max_doc_chars: 20000
+chat_fraction: 0.10       # share of rendered SFT chat transcripts in the mixture
+min_frequency: 2
+reserved: 0               # extra reserved special tokens
+
+# Tokenizer design
+split_digits: true        # split digits individually for arithmetic
+nfc: false                # NFC normalization makes decode lossy for non-NFC text
+decontaminate: true       # 13-gram benchmark decontamination; false is debug-only
+
+# Held-out evaluation for the report and W&B metrics
+eval_every: 50            # hold out every Nth document
+eval_cap_chars: 5000000
+dims: [384, 512, 768]     # d_model values for embedding-parameter table
+seed: 1026
+
+# Optional Weights & Biases logging (standard logging still runs).
+# API key: WANDB_API_KEY env/secrets, or --wandb-token on the CLI.
+wandb: false              # true enables W&B (CLI: --wandb)
+wandb_project: looped-lm-tokenizer
+wandb_run_name: tokenizer-16k-train     # e.g. tokenizer-16k (default: auto-generated)
+wandb_entity: null
+wandb_tags: null          # e.g. [tokenizer, 16k]
+wandb_mode: online        # online | offline | disabled

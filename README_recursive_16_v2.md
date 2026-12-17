@@ -97,6 +97,21 @@ never frozen as a padding row: padding is excluded by attention/loss masks, so
 the model can learn to emit EOS. The model's `vocab_size` must be at least
 `len(tokenizer)`.
 
+`train_tokenizer.py train` accepts an optional YAML config; the shipped
+`configs/tokenizer.yaml` contains every training setting and W&B option:
+
+```bash
+python train_tokenizer.py train --config configs/tokenizer.yaml \
+  --out modern_reasoning_tokenizer.json
+# optional W&B (standard logging still runs):
+#   --wandb --wandb-run-name tokenizer-16k   (set WANDB_API_KEY in env/secrets)
+```
+
+Explicit CLI flags override YAML values. YAML keys are the long flag names
+with `-` replaced by `_`, and negated flags use positive names
+(`split_digits`, `decontaminate`). The full flag table and W&B details are in
+`THESIS_EXPERIMENT_PLAN.md` Section 3.
+
 On Windows, DataLoader workers use `spawn`, and streaming Hugging Face
 iterators cannot be pickled. The loader detects this and falls back to
 `num_workers=0` with a warning; use Linux/macOS for multi-worker streaming.

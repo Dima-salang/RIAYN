@@ -46,15 +46,40 @@ Usage
         --out modern_reasoning_tokenizer.json --vocab-size 16384 \
         --max-chars 200000000
 
+    # Config-driven run (all train flags can live in a YAML file)
+    python train_tokenizer.py train --config configs/tokenizer.yaml
+    # Any explicit CLI flag overrides the YAML value, e.g.:
+    python train_tokenizer.py train --config configs/tokenizer.yaml \
+        --wandb --wandb-run-name tokenizer-16k
+
+    # Optional Weights & Biases logging (standard logging still runs)
+    python train_tokenizer.py train \
+        --thesis-module thesis_recursive_16_pretrain_v2.py \
+        --out modern_reasoning_tokenizer.json \
+        --wandb --wandb-run-name tokenizer-16k
+    # Prefer WANDB_API_KEY in the environment over --wandb-token, which can
+    # leak through shell history or process listings.  Tokens are rejected in
+    # YAML config files.
+
     # Offline / custom text (no thesis module needed)
     python train_tokenizer.py train --corpus ./my_texts --out tok.json
 
     # Re-inspect any tokenizer.json
     python train_tokenizer.py inspect --tokenizer modern_reasoning_tokenizer.json
 
-Dependencies: ``pip install tokenizers``  (``datasets`` + the thesis module's
-own dependencies for the real run; ``transformers`` is optional and only used
-for an extra load check).
+    # Tokenizer YAML config (keys = CLI flags with '-' -> '_'):
+    #   out, vocab_size, thesis_module, corpus, glob, max_chars, max_doc_chars,
+    #   chat_fraction, min_frequency, reserved, split_digits, nfc,
+    #   decontaminate, eval_every, eval_cap_chars, dims, seed, wandb,
+    #   wandb_project, wandb_run_name, wandb_entity, wandb_tags, wandb_mode
+    # Negated CLI flags are written positively in YAML:
+    #   split_digits: true       (default; --no-split-digits => false)
+    #   decontaminate: true      (default; --no-decontaminate => false)
+    # See configs/tokenizer.yaml for a commented example.
+
+Dependencies: ``pip install tokenizers pyyaml``  (``pyyaml`` is only needed
+for ``--config``; ``datasets`` + the thesis module's own dependencies for the
+real run; ``transformers`` is optional and only used for an extra load check).
 
 References: Sennrich et al. (2016) BPE; Wang et al. (2020) byte-level BPE;
 Singh & Strouse (2024) Tokenization counts; Tao et al. (2024) Scaling Laws with
@@ -186,11 +211,16 @@ def sample_corpus(
     sources: list[Source], max_chars: int, max_doc_chars: int, seed: int,
     scrub: Sequence[str], eval_every: int, eval_cap_chars: int,
     stats: dict[str, Any], eval_docs: list[str],
+    on_progress: Callable[[int, int, int], None] | None = None,
 ) -> Iterator[str]:
     """Weighted document stream; every ``eval_every``-th doc is held out for
     the report instead of training.  Marker strings are scrubbed because the
     BPE trainer does not extract added tokens from raw text and would learn
-    merges over the literal characters of ``<think>``."""
+    merges over the literal characters of ``<think>``.
+
+    ``on_progress(train_chars, eval_chars, docs_seen)`` is called at most every
+    30 seconds while the corpus is consumed; it feeds the optional W&B logger
+    and does not affect the stream."""
     rng = random.Random(seed)
     iters = [s.make() for s in sources]
     weights = [max(s.weight, 0.0) for s in sources]
@@ -229,6 +259,8 @@ def sample_corpus(
             total += len(text)
             if time.time() - last_log > 30:
                 LOGGER.info("corpus: %.1fM / %.1fM chars", total / 1e6, max_chars / 1e6)
+                if on_progress is not None:
+                    on_progress(total, eval_chars, n_seen)
                 last_log = time.time()
             yield text
     finally:
@@ -337,6 +369,28 @@ def verify(tok: Tokenizer, vocab_size: int, think_start: str, think_end: str,
     return bad
 
 
+def heldout_stats(tok: Tokenizer, eval_docs: Sequence[str]) -> dict[str, float]:
+    """Held-out compression/usage metrics, shared by the report and W&B."""
+    if not eval_docs:
+        return {}
+    n_tok = n_bytes = n_words = 0
+    used: set[int] = set()
+    for doc in eval_docs:
+        ids = tok.encode(doc, add_special_tokens=False).ids
+        n_tok += len(ids)
+        n_bytes += len(doc.encode("utf-8"))
+        n_words += len(doc.split())
+        used.update(ids)
+    V = tok.get_vocab_size(with_added_tokens=True)
+    return {
+        "heldout/docs": float(len(eval_docs)),
+        "heldout/mb": n_bytes / 1e6,
+        "heldout/bytes_per_token": n_bytes / max(n_tok, 1),
+        "heldout/tokens_per_word": n_tok / max(n_words, 1),
+        "heldout/vocab_used": len(used) / max(V, 1),
+    }
+
+
 def report(tok: Tokenizer, eval_docs: Sequence[str], dims: Sequence[int],
            think_start: str, think_end: str) -> None:
     V = tok.get_vocab_size(with_added_tokens=True)
@@ -350,19 +404,13 @@ def report(tok: Tokenizer, eval_docs: Sequence[str], dims: Sequence[int],
     )
     print("\nsample tokenization:")
     print("  " + " | ".join(tok.encode(sample, add_special_tokens=False).tokens))
-    if eval_docs:
-        n_tok = n_bytes = n_words = 0
-        used: set[int] = set()
-        for doc in eval_docs:
-            ids = tok.encode(doc, add_special_tokens=False).ids
-            n_tok += len(ids)
-            n_bytes += len(doc.encode("utf-8"))
-            n_words += len(doc.split())
-            used.update(ids)
-        print(f"\nheld-out text ({len(eval_docs)} docs, {n_bytes/1e6:.1f} MB):")
-        print(f"  bytes/token      : {n_bytes / max(n_tok, 1):.3f}")
-        print(f"  tokens/word      : {n_tok / max(n_words, 1):.3f}")
-        print(f"  vocab used       : {len(used) / V:.1%}  "
+    hstats = heldout_stats(tok, eval_docs)
+    if hstats:
+        print(f"\nheld-out text ({int(hstats['heldout/docs'])} docs, "
+              f"{hstats['heldout/mb']:.1f} MB):")
+        print(f"  bytes/token      : {hstats['heldout/bytes_per_token']:.3f}")
+        print(f"  tokens/word      : {hstats['heldout/tokens_per_word']:.3f}")
+        print(f"  vocab used       : {hstats['heldout/vocab_used']:.1%}  "
               "(low => vocab larger than the data supports)")
     vocab = tok.get_vocab()
     longest = sorted(vocab, key=len, reverse=True)[:12]
@@ -376,6 +424,201 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+class WandbLogger:
+    """Optional, non-fatal Weights & Biases logging for tokenizer training.
+
+    Standard ``logging`` always runs.  W&B is initialized only when
+    ``--wandb`` is passed.  A missing package, bad token, or network error
+    disables W&B with a warning so tokenizer training still completes.
+    """
+
+    def __init__(
+        self, *, run_name: str | None, project: str, entity: str | None,
+        token: str | None, mode: str, tags: Sequence[str] | None,
+        config: dict[str, Any],
+    ) -> None:
+        self.run: Any | None = None
+        if mode == "disabled":
+            return
+        try:
+            import wandb
+        except ImportError as exc:
+            LOGGER.warning("W&B logging disabled: wandb is not installed (%s)", exc)
+            return
+        try:
+            if token and mode != "offline":
+                wandb.login(key=token, relogin=True)
+            self.run = wandb.init(
+                project=project,
+                name=run_name or None,
+                entity=entity or None,
+                mode=mode,
+                tags=list(tags) if tags else None,
+                config=config,
+            )
+        except Exception as exc:
+            LOGGER.warning("W&B logging disabled: %s", exc)
+            self.run = None
+            return
+        LOGGER.info("W&B logging enabled: %s", getattr(self.run, "url", project))
+
+    @property
+    def enabled(self) -> bool:
+        return self.run is not None
+
+    def log(self, metrics: dict[str, Any]) -> None:
+        if self.run is None:
+            return
+        try:
+            self.run.log(dict(metrics))
+        except Exception as exc:
+            LOGGER.warning("W&B log failed (training continues): %s", exc)
+
+    def summary(self, metrics: dict[str, Any]) -> None:
+        if self.run is None:
+            return
+        try:
+            self.run.summary.update(dict(metrics))
+        except Exception as exc:
+            LOGGER.warning("W&B summary failed (training continues): %s", exc)
+
+    def finish(self) -> None:
+        if self.run is None:
+            return
+        try:
+            self.run.finish()
+        except Exception as exc:
+            LOGGER.warning("W&B finish failed: %s", exc)
+        finally:
+            self.run = None
+
+
+# ---------------------------------------------------------------------------
+# Optional YAML config (train subcommand)
+# ---------------------------------------------------------------------------
+
+# Config key -> (argparse destination, value kind).  Keys are the long CLI
+# flag names with '-' replaced by '_'; negated flags use positive names.
+TOKENIZER_CONFIG_FIELDS: dict[str, tuple[str, str]] = {
+    "out": ("out", "str"),
+    "vocab_size": ("vocab_size", "int"),
+    "thesis_module": ("thesis_module", "str_or_none"),
+    "corpus": ("corpus", "str_list_or_none"),
+    "glob": ("glob", "str"),
+    "max_chars": ("max_chars", "int"),
+    "max_doc_chars": ("max_doc_chars", "int"),
+    "chat_fraction": ("chat_fraction", "float"),
+    "min_frequency": ("min_frequency", "int"),
+    "reserved": ("reserved", "int"),
+    "split_digits": ("no_split_digits", "not_bool"),
+    "nfc": ("nfc", "bool"),
+    "decontaminate": ("no_decontaminate", "not_bool"),
+    "eval_every": ("eval_every", "int"),
+    "eval_cap_chars": ("eval_cap_chars", "int"),
+    "dims": ("dims", "int_list"),
+    "seed": ("seed", "int"),
+    "wandb": ("wandb", "bool"),
+    "wandb_project": ("wandb_project", "str"),
+    "wandb_run_name": ("wandb_run_name", "str_or_none"),
+    "wandb_entity": ("wandb_entity", "str_or_none"),
+    "wandb_tags": ("wandb_tags", "str_list_or_none"),
+    "wandb_mode": ("wandb_mode", "choice"),
+}
+_WANDB_MODES = ("online", "offline", "disabled")
+
+
+def _coerce_config_value(path: Path, key: str, value: Any, kind: str) -> Any:
+    def fail(expected: str) -> Any:
+        raise ValueError(
+            f"{path}: {key!r} must be {expected}, got {type(value).__name__} ({value!r})"
+        )
+
+    if kind in {"bool", "not_bool"}:
+        if not isinstance(value, bool):
+            fail("a boolean")
+        return value
+    if kind == "int":
+        if isinstance(value, bool) or not isinstance(value, int):
+            fail("an integer")
+        return value
+    if kind == "float":
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            fail("a number")
+        return float(value)
+    if kind == "str":
+        if not isinstance(value, str) or not value:
+            fail("a non-empty string")
+        return value
+    if kind == "str_or_none":
+        if value is not None and not isinstance(value, str):
+            fail("a string or null")
+        return value
+    if kind == "int_list":
+        if (not isinstance(value, list) or not value
+                or any(isinstance(x, bool) or not isinstance(x, int) for x in value)):
+            fail("a non-empty list of integers")
+        return list(value)
+    if kind in {"str_list", "str_list_or_none"}:
+        if value is None and kind == "str_list_or_none":
+            return None
+        if isinstance(value, str):
+            return [value]
+        if isinstance(value, list) and all(isinstance(x, str) for x in value):
+            return list(value)
+        fail("a string, a list of strings" + (" or null" if kind == "str_list_or_none" else ""))
+    if kind == "choice":
+        if value not in _WANDB_MODES:
+            fail("one of " + ", ".join(_WANDB_MODES))
+        return value
+    raise AssertionError(f"unknown config kind {kind!r}")
+
+
+def load_tokenizer_config(path: str | Path) -> dict[str, Any]:
+    """Load an optional YAML config for ``train`` as argparse defaults.
+
+    CLI flags parsed afterwards override these values.  Unknown keys and wrong
+    types raise ``ValueError``; secrets are rejected.
+    """
+    path = Path(path)
+    if not path.exists():
+        raise FileNotFoundError(f"Tokenizer config not found: {path}")
+    try:
+        import yaml
+    except ImportError as exc:  # pragma: no cover - depends on environment
+        raise RuntimeError("PyYAML is required for --config: pip install pyyaml") from exc
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"{path}: config must be a YAML mapping")
+    defaults: dict[str, Any] = {}
+    seen_dests: set[str] = set()
+    for raw_key, value in raw.items():
+        if not isinstance(raw_key, str):
+            raise ValueError(f"{path}: keys must be strings, got {raw_key!r}")
+        key = raw_key.strip().replace("-", "_")
+        if key == "wandb_token":
+            raise ValueError(
+                f"{path}: do not store wandb_token in YAML; use WANDB_API_KEY "
+                "in the environment or pass --wandb-token on the CLI"
+            )
+        spec = TOKENIZER_CONFIG_FIELDS.get(key)
+        if spec is None:
+            raise ValueError(
+                f"{path}: unknown key {raw_key!r}; allowed keys: "
+                + ", ".join(sorted(TOKENIZER_CONFIG_FIELDS))
+            )
+        dest, kind = spec
+        if dest in seen_dests:
+            raise ValueError(f"{path}: duplicate setting for {raw_key!r}")
+        parsed = _coerce_config_value(path, key, value, kind)
+        if kind == "not_bool":
+            parsed = not parsed
+        defaults[dest] = parsed
+        seen_dests.add(dest)
+    return defaults
 
 
 # ---------------------------------------------------------------------------
@@ -398,48 +641,96 @@ def cmd_train(args: argparse.Namespace) -> int:
     else:
         raise SystemExit("Provide --thesis-module (real mixture) or --corpus (local text)")
 
+    wb = None
+    if args.wandb:
+        # Never put the API token in the W&B config or the local meta.json.
+        wb_config = {k: v for k, v in vars(args).items()
+                     if k not in {"fn", "wandb_token"}}
+        wb_config["sources"] = [{"name": s.name, "weight": s.weight} for s in sources]
+        wb = WandbLogger(
+            run_name=args.wandb_run_name, project=args.wandb_project,
+            entity=args.wandb_entity, token=args.wandb_token,
+            mode=args.wandb_mode, tags=args.wandb_tags, config=wb_config,
+        )
+
     stats: dict[str, Any] = {}
     eval_docs: list[str] = []
-    corpus = sample_corpus(
-        sources, args.max_chars, args.max_doc_chars, args.seed,
-        scrub=(think_start, think_end), eval_every=args.eval_every,
-        eval_cap_chars=args.eval_cap_chars, stats=stats, eval_docs=eval_docs,
-    )
-    t0 = time.time()
-    tok = train_tokenizer(
-        corpus, args.vocab_size, think_start, think_end, args.reserved,
-        split_digits=not args.no_split_digits, nfc=args.nfc,
-        min_frequency=args.min_frequency,
-    )
-    LOGGER.info("trained in %.0fs on %.1fM chars", time.time() - t0, stats["train_chars"] / 1e6)
 
-    failures = verify(tok, args.vocab_size, think_start, think_end, not args.no_split_digits)
-    out = Path(args.out)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    tok.save(str(out))
-    meta = {
-        "vocab_size": tok.get_vocab_size(with_added_tokens=True),
-        "eos_token": EOS_TOKEN, "eos_id": tok.token_to_id(EOS_TOKEN),
-        "think_start": think_start, "think_end": think_end,
-        "think_start_id": tok.token_to_id(think_start),
-        "think_end_id": tok.token_to_id(think_end),
-        "split_digits": not args.no_split_digits, "nfc": args.nfc,
-        "reserved": args.reserved, "seed": args.seed,
-        "tokenizer_sha256": sha256_file(out),
-        "thesis_module_sha256": sha256_file(Path(args.thesis_module)) if args.thesis_module else None,
-        "corpus": stats, "verify_failures": failures,
-        "tokenizers_version": __import__("tokenizers").__version__,
-    }
-    Path(str(out) + ".meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False),
-                                             encoding="utf-8")
-    report(tok, eval_docs, args.dims, think_start, think_end)
-    if failures:
-        print("\nVERIFICATION FAILED:")
-        for f in failures:
-            print("  -", f)
-        return 1
-    print(f"\nOK. Wrote {out} (sha256 {meta['tokenizer_sha256'][:16]}...) and {out}.meta.json")
-    return 0
+    def on_progress(train_chars: int, eval_chars: int, docs_seen: int) -> None:
+        if wb is not None:
+            wb.log({
+                "corpus/train_chars": train_chars,
+                "corpus/train_megachars": train_chars / 1e6,
+                "corpus/eval_chars": eval_chars,
+                "corpus/docs_seen": docs_seen,
+            })
+
+    try:
+        corpus = sample_corpus(
+            sources, args.max_chars, args.max_doc_chars, args.seed,
+            scrub=(think_start, think_end), eval_every=args.eval_every,
+            eval_cap_chars=args.eval_cap_chars, stats=stats, eval_docs=eval_docs,
+            on_progress=on_progress,
+        )
+        t0 = time.time()
+        tok = train_tokenizer(
+            corpus, args.vocab_size, think_start, think_end, args.reserved,
+            split_digits=not args.no_split_digits, nfc=args.nfc,
+            min_frequency=args.min_frequency,
+        )
+        elapsed = time.time() - t0
+        LOGGER.info("trained in %.0fs on %.1fM chars", elapsed, stats["train_chars"] / 1e6)
+
+        failures = verify(tok, args.vocab_size, think_start, think_end, not args.no_split_digits)
+        out = Path(args.out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        tok.save(str(out))
+        meta = {
+            "vocab_size": tok.get_vocab_size(with_added_tokens=True),
+            "eos_token": EOS_TOKEN, "eos_id": tok.token_to_id(EOS_TOKEN),
+            "think_start": think_start, "think_end": think_end,
+            "think_start_id": tok.token_to_id(think_start),
+            "think_end_id": tok.token_to_id(think_end),
+            "split_digits": not args.no_split_digits, "nfc": args.nfc,
+            "reserved": args.reserved, "seed": args.seed,
+            "tokenizer_sha256": sha256_file(out),
+            "thesis_module_sha256": sha256_file(Path(args.thesis_module)) if args.thesis_module else None,
+            "corpus": stats, "verify_failures": failures,
+            "tokenizers_version": __import__("tokenizers").__version__,
+        }
+        Path(str(out) + ".meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False),
+                                                 encoding="utf-8")
+        report(tok, eval_docs, args.dims, think_start, think_end)
+
+        if wb is not None:
+            final: dict[str, Any] = {
+                "tokenizer/vocab_size": meta["vocab_size"],
+                "tokenizer/vocab_multiple_of_64": float(meta["vocab_size"] % 64 == 0),
+                "tokenizer/train_chars": stats.get("train_chars", 0),
+                "tokenizer/train_seconds": elapsed,
+                "tokenizer/sha256": meta["tokenizer_sha256"],
+                "verify/failures": len(failures),
+                "verify/passed": float(not failures),
+                **heldout_stats(tok, eval_docs),
+            }
+            for d in args.dims:
+                final[f"embedding_params/d{d}"] = meta["vocab_size"] * d
+            for name, n_chars in stats.get("chars_by_source", {}).items():
+                final[f"corpus/chars/{name}"] = n_chars
+                final[f"corpus/docs/{name}"] = stats.get("docs_by_source", {}).get(name, 0)
+            wb.log(final)
+            wb.summary(final)
+
+        if failures:
+            print("\nVERIFICATION FAILED:")
+            for f in failures:
+                print("  -", f)
+            return 1
+        print(f"\nOK. Wrote {out} (sha256 {meta['tokenizer_sha256'][:16]}...) and {out}.meta.json")
+        return 0
+    finally:
+        if wb is not None:
+            wb.finish()
 
 
 def cmd_inspect(args: argparse.Namespace) -> int:
@@ -457,11 +748,14 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     return 0 if not failures else 1
 
 
-def build_parser() -> argparse.ArgumentParser:
+def build_parser(train_defaults: dict[str, Any] | None = None) -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = p.add_subparsers(dest="command", required=True)
 
     t = sub.add_parser("train", help="train and verify a tokenizer")
+    t.add_argument("--config", default=None,
+                   help="optional YAML tokenizer config (see configs/tokenizer.yaml); "
+                        "explicit CLI flags override values from the file")
     t.add_argument("--out", default="modern_reasoning_tokenizer.json")
     t.add_argument("--vocab-size", type=int, default=16384)
     t.add_argument("--thesis-module", default=None,
@@ -481,7 +775,25 @@ def build_parser() -> argparse.ArgumentParser:
     t.add_argument("--eval-cap-chars", type=int, default=5_000_000)
     t.add_argument("--dims", type=int, nargs="+", default=[384, 512, 768])
     t.add_argument("--seed", type=int, default=1026)
+    t.add_argument("--wandb", action="store_true",
+                   help="also log corpus/tokenizer metrics to Weights & Biases "
+                        "(standard logging always runs)")
+    t.add_argument("--wandb-project", default="looped-lm-tokenizer")
+    t.add_argument("--wandb-run-name", default=None,
+                   help="W&B run name (default: auto-generated)")
+    t.add_argument("--wandb-token", default=None,
+                   help="W&B API key; prefer WANDB_API_KEY in the environment, "
+                        "since CLI values can leak through shell history")
+    t.add_argument("--wandb-entity", default=None)
+    t.add_argument("--wandb-tags", nargs="*", default=None)
+    t.add_argument("--wandb-mode", choices=["online", "offline", "disabled"],
+                   default="online",
+                   help="'disabled' skips W&B entirely")
     t.set_defaults(fn=cmd_train)
+    if train_defaults:
+        # Config values are applied as parser defaults so explicitly passed
+        # CLI flags still win.
+        t.set_defaults(**train_defaults)
 
     i = sub.add_parser("inspect", help="report and verify an existing tokenizer.json")
     i.add_argument("--tokenizer", required=True)
@@ -495,7 +807,20 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s",
                         datefmt="%H:%M:%S")
-    args = build_parser().parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    train_defaults: dict[str, Any] | None = None
+    if raw_argv and raw_argv[0] == "train":
+        # Pre-parse only --config so the full parser can receive YAML values
+        # as defaults; explicit CLI flags then override them normally.
+        pre = argparse.ArgumentParser(add_help=False)
+        pre.add_argument("--config", default=None)
+        pre_args, _ = pre.parse_known_args(raw_argv[1:])
+        if pre_args.config:
+            try:
+                train_defaults = load_tokenizer_config(pre_args.config)
+            except (OSError, ValueError, RuntimeError) as exc:
+                raise SystemExit(f"tokenizer config error: {exc}") from None
+    args = build_parser(train_defaults=train_defaults).parse_args(raw_argv)
     return args.fn(args)
 
 
