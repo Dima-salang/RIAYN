@@ -453,13 +453,17 @@ class TrainConfig(BaseModel):
         if phase == "pretrain":
             return cls(phase=phase)
         if phase == "sft":
+            # ``reset_optimizer`` belongs to an *initialization* load, not to
+            # the phase preset.  The ``init_checkpoint`` path in Trainer.fit
+            # already calls load(..., reset_optimizer=True); leaving this true
+            # here would make ``--resume`` on an SFT run discard the optimizer,
+            # scheduler, RNG state, and step counter and restart at step 0.
             return cls(
                 phase=phase,
                 lr=2e-5,
                 steps=2000,
                 eval_every=200,
                 checkpoint_every=200,
-                reset_optimizer=True,
             )
         return cls(
             phase=phase,
@@ -4157,6 +4161,12 @@ def run_self_tests() -> int:
         out = sample_next_token(logits, used, temperature=0.0, repetition_penalty=2.0)
         assert out.squeeze(-1).tolist() == [3, 2], "repetition penalty is not row-wise"
 
+    def test_phase_presets() -> None:
+        # A phase preset must not make --resume reset the optimizer and step.
+        assert TrainConfig.for_phase("pretrain").reset_optimizer is False
+        assert TrainConfig.for_phase("sft").reset_optimizer is False
+        assert TrainConfig.for_phase("sft").lr < TrainConfig.for_phase("pretrain").lr
+
     check("RoPE preserves norms", test_rope)
     check("causal attention ignores the future", test_causal)
     check("KV cache equals full forward", test_cache)
@@ -4172,10 +4182,11 @@ def run_self_tests() -> int:
     check("content holdout and n-gram decontamination", test_doc_bucket_and_decontam)
     check("evaluation coverage accounting", test_eval_accounting)
     check("repetition penalty is per-row", test_repetition_penalty_rows)
+    check("phase presets preserve SFT resume state", test_phase_presets)
 
     if failures:
         raise AssertionError(f"Self-tests failed: {failures}")
-    LOGGER.info("All %d self-tests passed", 15)
+    LOGGER.info("All %d self-tests passed", 16)
     return 0
 
 

@@ -42,7 +42,7 @@ Usage
 -----
     # Real run: streams the thesis mixture (needs `datasets` + network)
     python train_tokenizer.py train \
-        --thesis-module thesis_recursive_16_pretrain_v2_1.py \
+        --thesis-module thesis_recursive_16_pretrain_v2.py \
         --out modern_reasoning_tokenizer.json --vocab-size 16384 \
         --max-chars 200000000
 
