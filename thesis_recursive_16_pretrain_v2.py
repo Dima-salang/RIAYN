@@ -102,14 +102,6 @@ block applications per token:
     simplelooped:  A = B * n_passes
     recursive:     A = B * max_y_steps * (max_z_steps + 1)
 
-The recursive default (B=8, T=4, n=3) performs 128 block applications, not
-16.  The old ``total_unrolled_layers = n_layer * max_y_steps`` comment was
-therefore wrong.  ``compute_report`` prints parameters, applications, an
-estimate of training FLOPs, and KV-cache size so that comparisons can be
-made parameter-matched (same B) or compute-matched (same A) explicitly.
-Training FLOPs are approximated as ``6 * N_eff * tokens`` (Kaplan et al.,
-2020), where ``N_eff`` counts block parameters once per application plus
-embedding/head parameters once.
 
 Usage
 -----

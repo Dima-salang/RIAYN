@@ -12,4 +12,5 @@ step_*.pt
 __pycache__/
 *.pyc
 .ipynb_checkpoints/
+.cache/
 .env
