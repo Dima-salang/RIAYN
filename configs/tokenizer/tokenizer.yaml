@@ -48,7 +48,7 @@ seed: 1026
 
 # Optional Weights & Biases logging (standard logging still runs).
 # API key: WANDB_API_KEY env/secrets, or --wandb-token on the CLI.
-wandb: true               # true enables W&B (CLI: --wandb)
+wandb: false             # true enables W&B (CLI: --wandb)
 wandb_project: looped-lm-tokenizer
 wandb_run_name: tokenizer-16k-train     # e.g. tokenizer-16k (default: auto-generated)
 wandb_entity: null
