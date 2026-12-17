@@ -1,0 +1,15 @@
+# Never commit the original reference script: it contains live credentials.
+thesis_recursive_16_pretrain.py
+
+# Training outputs and checkpoints (push code to GitHub; store artifacts elsewhere)
+runs/
+thesis_runs/
+*.pt
+*.pt.tmp
+step_*.pt
+
+# Python / notebook / local secrets
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.env
