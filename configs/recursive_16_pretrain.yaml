@@ -67,6 +67,9 @@ train:
   early_stop_patience: 0
   resume: false
   reset_optimizer: false
+  hf_upload: true
+  hf_repo_id: lgputs/RIAYN
+  hf_repo_type: model
 
 wandb_project: looped-depth-lm
 wandb_mode: disabled
