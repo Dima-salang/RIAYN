@@ -1,13 +1,104 @@
 # Looped-Depth Language Models — v2
 
 Main artifact: `thesis_recursive_16_pretrain_v2.py` (single file, no required
-network access for the invariant and smoke tests). The original
-`thesis_recursive_16_pretrain.py` is kept only as a reference; it contains live
-credentials. Revoke/rotate those credentials and do not distribute that file.
+network access for the invariant and smoke tests).
 
-The concrete thesis experiment sequence, model scales, token budgets, config
-catalog, and copy-paste Colab/Kaggle commands are in
-**[THESIS_EXPERIMENT_PLAN.md](THESIS_EXPERIMENT_PLAN.md)**.
+## Git and GitHub workflow
+
+GitHub holds code, configs, docs, and optionally the tokenizer JSON; it does
+not hold checkpoints or run outputs. `.gitignore` already excludes `runs/`,
+`thesis_runs/`, `*.pt`, `*.pt.tmp`, `step_*.pt`, `.env`, `.cache/`,
+`__pycache__/`, notebook checkpoints, and the credential-bearing reference file
+`thesis_recursive_16_pretrain.py`.
+
+
+### What belongs in Git
+
+| Item | GitHub? | Where to keep it |
+|---|---|---|
+| Script, `configs/`, docs, `.gitignore` | Yes | GitHub; clone each session |
+| `modern_reasoning_tokenizer.json` + `.meta.json` | Yes, if small | Commit for reproducibility (verify no secrets) |
+| `runs/`, `best.pt`, `last.pt`, `step_*.pt` | **No** | Drive, Kaggle output, or Hugging Face Hub |
+| Logs / prediction JSONL / final tables | Prefer no | Drive or Kaggle output; archive final results separately |
+
+Checkpoint files contain model weights and Adam optimizer state, so they are
+roughly 190 MB each for 15.7M-parameter models and about 610 MB each for
+50.7M models. That exceeds GitHub's 100 MB per-file limit, bloats git history,
+and is not a resumable writable store. Use Hugging Face Hub or Drive/Kaggle
+output instead.
+
+### Day-to-day git operation
+
+```bash
+git status
+git add <changed files>
+git commit -m "describe the change"
+git push
+```
+
+In a Colab/Kaggle session, `git pull` updates an existing clone. If you edit
+code in a session and want it next time, commit and push from the notebook
+(using a token), or make changes locally and push; otherwise the clone is fresh
+each session.
+
+### Cloning in Colab/Kaggle
+
+Public repository:
+
+Colab:
+
+```python
+!git clone --depth 1 https://github.com/<USER>/<REPO>.git /content/Thesis
+%cd /content/Thesis
+```
+
+Kaggle (enable **Internet** in Notebook settings):
+
+```python
+!git clone --depth 1 https://github.com/<USER>/<REPO>.git /kaggle/working/Thesis
+%cd /kaggle/working/Thesis
+```
+
+**Private repository.** Store a fine-grained, read-only GitHub token
+(Contents: Read) in Colab Secrets (key icon in the left sidebar) or Kaggle
+Secrets (Add-ons → Secrets) under the name `GITHUB_TOKEN`. Never paste a token
+into a notebook cell or commit it.
+
+Colab:
+
+```python
+from google.colab import userdata
+import os, subprocess
+
+token = userdata.get("GITHUB_TOKEN")
+subprocess.run([
+    "git", "clone", "--depth", "1",
+    f"https://x-access-token:{token}@github.com/<USER>/<REPO>.git",
+    "/content/Thesis",
+], check=True, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+%cd /content/Thesis
+```
+
+Kaggle:
+
+```python
+from kaggle_secrets import UserSecretsClient
+import os, subprocess
+
+token = UserSecretsClient().get_secret("GITHUB_TOKEN")
+subprocess.run([
+    "git", "clone", "--depth", "1",
+    f"https://x-access-token:{token}@github.com/<USER>/<REPO>.git",
+    "/kaggle/working/Thesis",
+], check=True, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+%cd /kaggle/working/Thesis
+```
+
+The token is embedded in the clone URL in this simple form and stored in the
+ephemeral runtime's `.git/config`; that runtime is discarded and `.git/` is
+never committed. Do not print the URL or copy `.git/` from that session. For a
+stricter setup, use an askpass helper or `git -c http.extraheader=...` so the
+token is not written into `.git/config`.
 
 ## What the code implements
 
@@ -38,13 +129,6 @@ conditioning. The two extra RMSNorm gains are included in `param_estimate`.
 Checkpoints created before this normalization was added are incompatible with
 the current recursive forward pass.
 
-The default `n_layer=8, max_y_steps=4, max_z_steps=3` therefore performs
-**128** block applications per token, not 16. It has roughly 30.9M parameters at
-`d_model=512, vocab_size=16384`. If "16" in the old name meant 16 block
-applications, use e.g. `n_layer=4, max_y_steps=2, max_z_steps=1` (4·2·2 = 16),
-or `simplelooped` with `n_layer=8, n_passes=2`. Do not silently relabel a
-128-application model as "16".
-
 ## Install
 
 CPU:
@@ -54,20 +138,120 @@ python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
 python -m pip install "pydantic>=2" numpy pyyaml tqdm
 ```
 
-CUDA: install the matching `torch` wheel from pytorch.org, then the same extra
-packages. For real datasets, tokenizers, and W&B:
+CUDA: install the matching `torch` wheel from pytorch.org, then the extra
+packages. Full package set for real datasets, tokenizer training, W&B logging,
+and Hugging Face Hub storage:
 
 ```bash
-python -m pip install datasets transformers wandb
+python -m pip install "pydantic>=2" numpy pyyaml tqdm datasets transformers tokenizers wandb huggingface_hub
 ```
 
-Set credentials only through the environment (never in source):
+In Colab or Kaggle (cells starting with `!`):
 
 ```bash
-# PowerShell
+!pip -q install "pydantic>=2" numpy pyyaml tqdm datasets transformers tokenizers wandb huggingface_hub
+!nvidia-smi
+```
+
+Set credentials only through the environment or notebook Secrets (never in
+source or YAML):
+
+```bash
+# Local shell (PowerShell)
 $env:HF_TOKEN = "..."
 $env:WANDB_API_KEY = "..."
 ```
+
+```python
+# Colab Secrets: create HF_TOKEN, WANDB_API_KEY (and GITHUB_TOKEN for private git)
+from google.colab import userdata
+import os
+for name in ("HF_TOKEN", "WANDB_API_KEY"):
+    try:
+        value = userdata.get(name)
+    except Exception:
+        value = None
+    if value:
+        os.environ[name] = value
+```
+
+```python
+# Kaggle Secrets: Add-ons -> Secrets
+from kaggle_secrets import UserSecretsClient
+import os
+secrets = UserSecretsClient()
+for name in ("HF_TOKEN", "WANDB_API_KEY"):
+    try:
+        value = secrets.get_secret(name)
+    except Exception:
+        value = None
+    if value:
+        os.environ[name] = value
+```
+
+## Session setup (Colab or Kaggle)
+
+### Colab
+
+Mount Google Drive if you want persistent `RUNS` storage (optional when
+checkpoints are synced to Hugging Face Hub), then clone the repo and enter it
+with the [Git commands above](#git-and-github-workflow):
+
+```python
+from google.colab import drive
+drive.mount("/content/drive")
+%cd /content/Thesis
+```
+
+### Kaggle
+
+Clone the repo into `/kaggle/working/Thesis` as shown above, or attach the code
+as a Kaggle Dataset and copy it to writable storage:
+
+```bash
+!mkdir -p /kaggle/working/Thesis
+!cp -a /kaggle/input/thesis-code/. /kaggle/working/Thesis/
+%cd /kaggle/working/Thesis
+```
+
+Kaggle `/kaggle/working` is per-session. To persist a run across sessions, save
+a notebook version/output containing `/kaggle/working/thesis_runs`. In the next
+session, attach that previous output as an input dataset and copy it back
+before `--resume` (or restore with `hf_sync.py pull` from Hugging Face Hub):
+
+```bash
+!mkdir -p /kaggle/working/thesis_runs
+!cp -a /kaggle/input/<previous-output-dataset>/thesis_runs/. /kaggle/working/thesis_runs/
+```
+
+### Paths once per session
+
+```python
+import os
+RUNS = "/content/thesis_runs"                  # Colab local disk (no Drive needed)
+# RUNS = "/content/drive/MyDrive/thesis_runs"  # Colab with Drive
+# RUNS = "/kaggle/working/thesis_runs"         # Kaggle
+HF_REPO = "<HF_USER>/thesis-runs"
+TOKENIZER = RUNS + "/modern_reasoning_tokenizer.json"
+os.makedirs(RUNS, exist_ok=True)
+os.environ["RUNS"] = RUNS
+os.environ["TOKENIZER"] = TOKENIZER
+os.environ["HF_REPO"] = HF_REPO
+```
+
+For `%%bash` cells, export the same variables inside the cell:
+
+```bash
+export RUNS="/content/thesis_runs"
+export TOKENIZER="$RUNS/modern_reasoning_tokenizer.json"
+export HF_REPO="<HF_USER>/thesis-runs"
+```
+
+For training, use `precision: fp16` on T4/P100 and `bf16` on A100/L4; CPU
+fallback is `fp32`. Always pass the same tokenizer path to train/eval. Colab
+and Kaggle need Internet enabled for real dataset streaming, benchmark
+decontamination downloads at startup, and Hub sync; the offline self-test and
+smoke-test do not.
 
 ## Verify without network
 
@@ -138,7 +322,18 @@ step automatically.
 
 ## Commands
 
-Pretrain:
+Config-driven training is the recommended operating form; explicit CLI flags
+override values from the YAML config. Choose the config appropriate for your
+run from `configs/` (see `THESIS_EXPERIMENT_PLAN.md` for the experiment plan):
+
+```bash
+python thesis_recursive_16_pretrain_v2.py train \
+  --config configs/<config>.yaml \
+  --tokenizer "$TOKENIZER" \
+  --output-dir "$RUNS"
+```
+
+The direct-flag forms below are also supported. Pretrain:
 
 ```bash
 python thesis_recursive_16_pretrain_v2.py train \
@@ -260,6 +455,216 @@ is omitted; `train --init-checkpoint` does the same for phase transitions.
 Structural mismatches raise instead of silently random-initializing missing
 blocks.
 
+## Hugging Face Hub checkpoint storage
+
+Use a private Hugging Face **Dataset** repo such as `<HF_USER>/thesis-runs` as
+artifact storage. It mirrors `$RUNS/<run_name>/` (for example
+`<run_name>/last.pt`, `<run_name>/best.pt`, `<run_name>/config.json`,
+`<run_name>/step_*.pt`). Code and configs stay in GitHub; checkpoints stay out
+of Git.
+
+### Setup
+
+1. On huggingface.co create a token with **Write** access (or a fine-grained
+   token that can write to your chosen repository). Add it as a Secret named
+   `HF_TOKEN` in Colab Secrets (key icon in the left sidebar) or Kaggle Secrets
+   (Add-ons → Secrets), or export it in your environment. Never paste it into a
+   notebook cell or commit it.
+
+   Colab:
+
+   ```python
+   from google.colab import userdata
+   import os
+   os.environ["HF_TOKEN"] = userdata.get("HF_TOKEN")
+   ```
+
+   Kaggle:
+
+   ```python
+   from kaggle_secrets import UserSecretsClient
+   import os
+   os.environ["HF_TOKEN"] = UserSecretsClient().get_secret("HF_TOKEN")
+   ```
+
+2. Install the helper dependency (included in the full `pip` line above):
+   `!pip -q install -U huggingface_hub`
+3. Create the private Dataset repository once (or create it in the Hub UI):
+
+   ```bash
+   !python hf_sync.py init --repo-id "$HF_REPO"
+   ```
+
+   `init` creates a **private** repo by default; pass `--public` only if you
+   intentionally want it public.
+4. Set `RUNS`, `TOKENIZER`, and `HF_REPO` once per session as shown in
+   [Paths once per session](#paths-once-per-session).
+
+**What `hf_sync.py` stores.** By default `hf_sync.py` syncs `last.pt`,
+`best.pt`, and `config.json`, which is everything `--resume` and SFT
+initialization need. Add `--pattern "step_*.pt"` only if you also want the
+periodic step checkpoints from `hf_sync.py`; the Hub keeps old ones unless you
+delete them, so syncing all `step_*.pt` can use many GB over a full run. (The
+training script's built-in automatic upload below uploads every step checkpoint
+at each `checkpoint_every` step.)
+
+### Automatic upload from the training script (optional, off by default)
+
+Enable it per run with CLI flags:
+
+```bash
+!python thesis_recursive_16_pretrain_v2.py train \
+  --config configs/<config>.yaml \
+  --tokenizer "$TOKENIZER" --output-dir "$RUNS" \
+  --hf-upload --hf-repo "$HF_REPO"
+```
+
+or in YAML:
+
+```yaml
+train:
+  hf_upload: true
+  hf_repo_id: <HF_USER>/thesis-runs
+```
+
+- `--hf-upload` turns uploads on; `--no-hf-upload` turns them off even when a
+  config enables them. Leaving both flags out uses the config value (default:
+  off).
+- On rank 0, after every local `Trainer.save` call the script uploads the files
+  it just wrote to `<hf_repo_id>/<run_name>/`:
+  - `last.pt` and `config.json` on every save;
+  - `best.pt` when validation improves;
+  - `step_<step>.pt` at each `checkpoint_every` step.
+- It uses `HF_TOKEN` from the environment (or a stored `hf auth login`). The
+  Dataset repo must already exist; create it once with `hf_sync.py init`.
+- Uploads are synchronous: the checkpoint step waits for the upload to finish.
+  Import/auth/network failures are logged as warnings and training continues
+  locally.
+- Because every `step_*.pt` is uploaded, the Hub retains older step checkpoints
+  even after local `keep_last_n` pruning; watch your Hub storage quota or
+  delete old step files on the Hub if needed.
+
+### Manual push, pull, and background watch
+
+Upload a snapshot after or during a run:
+
+```bash
+!python hf_sync.py push \
+  --repo-id "$HF_REPO" --runs-dir "$RUNS" --run <run_name>
+```
+
+Restore a run directory on a new session (`last.pt`, `best.pt`, `config.json`)
+before `--resume`:
+
+```bash
+!python hf_sync.py pull \
+  --repo-id "$HF_REPO" --runs-dir "$RUNS" --run <run_name>
+```
+
+`push` and `pull` accept multiple `--run` arguments; omit `--run` or pass
+`--all` to sync all local runs (`push`/`watch`) or all runs found in the repo
+(`pull`). Run `python hf_sync.py <subcommand> --help` for all options.
+
+If you started a run without `--hf-upload`, launch `hf_sync.py watch`
+alongside training. It scans every `--interval` seconds and uploads only when a
+matching file's size/mtime changed:
+
+```bash
+!python hf_sync.py watch \
+  --repo-id "$HF_REPO" --runs-dir "$RUNS" \
+  --run <run_name> --interval 600
+```
+
+For a notebook that runs both processes and pushes a final snapshot:
+
+```python
+import os, subprocess
+
+env = os.environ.copy()
+train = subprocess.Popen([
+    "python", "thesis_recursive_16_pretrain_v2.py", "train",
+    "--config", "configs/<config>.yaml",
+    "--tokenizer", os.environ["TOKENIZER"],
+    "--output-dir", os.environ["RUNS"],
+], env=env)
+watch = subprocess.Popen([
+    "python", "hf_sync.py", "watch",
+    "--repo-id", os.environ["HF_REPO"],
+    "--runs-dir", os.environ["RUNS"],
+    "--run", "<run_name>",
+    "--interval", "600",
+], env=env)
+try:
+    rc = train.wait()
+finally:
+    watch.terminate()
+    try:
+        watch.wait(timeout=20)
+    except subprocess.TimeoutExpired:
+        watch.kill()
+if rc == 0:
+    subprocess.run([
+        "python", "hf_sync.py", "push",
+        "--repo-id", os.environ["HF_REPO"],
+        "--runs-dir", os.environ["RUNS"],
+        "--run", "<run_name>",
+    ], check=True, env=env)
+```
+
+If the runtime is killed between uploads, the checkpoint on the Hub is the last
+one uploaded. The checkpoint on local disk is written every `checkpoint_every`
+steps, so with `--interval 600` you lose at most the work since the last
+checkpoint written before the last successful upload.
+
+### Tokenizer persistence
+
+Either commit `modern_reasoning_tokenizer.json` and
+`modern_reasoning_tokenizer.json.meta.json` to the code repo (recommended if
+small), or store them at the root of the HF repo and download them on each new
+session:
+
+```python
+from huggingface_hub import HfApi, hf_hub_download
+
+# Upload once after training the tokenizer:
+api = HfApi()
+for name in ("modern_reasoning_tokenizer.json",
+             "modern_reasoning_tokenizer.json.meta.json"):
+    api.upload_file(path_or_fileobj=f"{RUNS}/{name}", path_in_repo=name,
+                    repo_id=HF_REPO, repo_type="dataset")
+
+# Download on a new session (if not committed to GitHub):
+for name in ("modern_reasoning_tokenizer.json",
+             "modern_reasoning_tokenizer.json.meta.json"):
+    hf_hub_download(repo_id=HF_REPO, filename=name, repo_type="dataset",
+                    local_dir=RUNS)
+```
+
+### Resume on a new Colab/Kaggle session
+
+```python
+# 1) Clone code from GitHub and cd into it (see Git section).
+# 2) Re-create HF_TOKEN / WANDB_API_KEY secrets and RUNS / HF_REPO / TOKENIZER
+#    as above (download the tokenizer if it lives on the Hub).
+```
+
+```bash
+# 3) Restore the run directory (last.pt, best.pt, config.json) into $RUNS.
+!python hf_sync.py pull \
+  --repo-id "$HF_REPO" --runs-dir "$RUNS" --run <run_name>
+
+# 4) Resume with exactly the same config, run_name, and global token batch.
+#    Add --hf-upload --hf-repo "$HF_REPO" to keep uploading thereafter
+#    (or set hf_upload/hf_repo_id in the config).
+!python thesis_recursive_16_pretrain_v2.py train \
+  --config configs/<config>.yaml \
+  --tokenizer "$TOKENIZER" --output-dir "$RUNS" \
+  --resume --hf-upload --hf-repo "$HF_REPO"
+```
+
+HF's large-file backend handles the ~190 MB / ~610 MB checkpoint files; the
+limitation is upload bandwidth and free-tier storage, not git's 100 MB cap.
+
 ## Resuming across Colab/Kaggle session limits
 
 `--resume` restores model weights, optimizer, scheduler, scaler, RNG state,
@@ -278,42 +683,21 @@ you do not replay the first documents in every new session. Holdout is
 content-hashed, so this does not change validation membership. Exact streaming
 position is therefore not restored on long resumes; the log says when this
 happens. Use the same `run_name` and `output_dir` pointing at persistent storage
-(e.g. mounted Google Drive or a Kaggle output/dataset path), and pass
-`--resume` on each new session:
+(e.g. mounted Google Drive, a Kaggle output/dataset path, or a directory
+restored with `hf_sync.py pull`), and pass `--resume` on each new session:
 
 ```bash
 python thesis_recursive_16_pretrain_v2.py train \
-  --arch recursive --phase pretrain \
-  --tokenizer modern_reasoning_tokenizer.json \
-  --output-dir /content/drive/MyDrive/thesis_runs \
-  --run-name recursive-16-pretrain --resume
+  --config configs/<config>.yaml \
+  --tokenizer "$TOKENIZER" \
+  --output-dir "$RUNS" \
+  --resume
 ```
 
 The periodic `last.pt` checkpoint is the resume anchor; `best.pt` and
-`step_*.pt` are for evaluation/archival.
-
-### Optional Hugging Face checkpoint upload
-
-Checkpoint upload is **off by default**. Enable it per run with
-`--hf-upload --hf-repo USER/thesis-runs`, or with:
-
-```yaml
-train:
-  hf_upload: true
-  hf_repo_id: USER/thesis-runs
-```
-
-Use `--no-hf-upload` to disable it even when a config enables it. When active,
-rank 0 uploads the files just written after every local `Trainer.save` call:
-`last.pt` and `config.json`, `best.pt` on a validation improvement, and
-`step_<step>.pt` every `checkpoint_every` steps, under
-`<repo_id>/<run_name>/` in a Hugging Face Dataset repo. It requires
-`pip install huggingface_hub`, a write token in `HF_TOKEN` (or `hf auth login`),
-and an existing repo (`python hf_sync.py init --repo-id USER/thesis-runs`).
-Uploads are synchronous and non-fatal: failures log a warning and training
-continues locally. `hf_sync.py pull` restores the same layout for `--resume` in
-a new session. See `THESIS_EXPERIMENT_PLAN.md` Section 2b for the full workflow,
-including the option to sync via `hf_sync.py watch` instead.
+`step_*.pt` are for evaluation/archival. See
+[Hugging Face Hub checkpoint storage](#hugging-face-hub-checkpoint-storage)
+for optional automatic upload and cross-session restore.
 
 ## Jupyter
 

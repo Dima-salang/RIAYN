@@ -417,12 +417,13 @@ class TrainConfig(BaseModel):
     resume: bool = False
     reset_optimizer: bool = False
     log_layer_gnorms: bool = False
-    # Optional checkpoint backup to a Hugging Face Hub dataset repo.  Off by
-    # default; enable with train.hf_upload=true (plus train.hf_repo_id) or the
+    # Optional checkpoint backup to a Hugging Face Hub repo.  Off by default;
+    # enable with train.hf_upload=true (plus train.hf_repo_id) or the
     # --hf-upload/--hf-repo CLI flags.  Requires huggingface_hub and HF_TOKEN
     # (or a stored `hf auth login`) with write access.
     hf_upload: bool = False
     hf_repo_id: str | None = None
+    hf_repo_type: Literal["dataset", "model"] = "model"
 
     @model_validator(mode="before")
     @classmethod
@@ -3311,17 +3312,22 @@ def upload_checkpoints_to_hf(
     filenames: Sequence[str],
     step: int,
     *,
+    repo_type: str = "model",
     api: Any | None = None,
 ) -> bool:
-    """Best-effort upload of just-written checkpoint files to a Hub dataset.
+    """Best-effort upload of just-written checkpoint files to a Hub repo.
 
-    Only the named files are included in the commit, under
-    ``<repo_id>/<run_name>/``.  Any import, auth, or network error is logged as
-    a warning and returns ``False`` so a storage failure cannot abort training.
-    ``api`` is injectable for the offline self-tests.
+    ``repo_type`` is ``"dataset"`` (default) or ``"model"``.  Only the named
+    files are included in the commit, under ``<repo_id>/<run_name>/``.  Any
+    import, auth, or network error is logged as a warning and returns ``False``
+    so a storage failure cannot abort training.  ``api`` is injectable for the
+    offline self-tests.
     """
     files = list(filenames)
     if not files:
+        return False
+    if repo_type not in ("dataset", "model"):
+        LOGGER.warning("HF checkpoint upload skipped: invalid repo_type %r", repo_type)
         return False
     if api is None:
         try:
@@ -3341,7 +3347,7 @@ def upload_checkpoints_to_hf(
         api.upload_folder(
             folder_path=str(folder),
             repo_id=repo_id,
-            repo_type="dataset",
+            repo_type=repo_type,
             path_in_repo=run_name,
             allow_patterns=files,
             commit_message=f"Checkpoint {run_name} step {step}",
@@ -3354,8 +3360,8 @@ def upload_checkpoints_to_hf(
         )
         return False
     LOGGER.info(
-        "Uploaded %s to Hugging Face dataset %s/%s",
-        ", ".join(files), repo_id, run_name,
+        "Uploaded %s to Hugging Face %s %s/%s",
+        ", ".join(files), repo_type, repo_id, run_name,
     )
     return True
 
@@ -3542,6 +3548,7 @@ class Trainer:
             folder=out,
             filenames=filenames,
             step=step,
+            repo_type=train.hf_repo_type,
         )
 
     def save(self, step: int, epoch: int = 0, is_best: bool = False) -> None:
@@ -4251,8 +4258,14 @@ def run_self_tests() -> int:
         ))
         assert cfg.train.hf_upload is True
         assert cfg.train.hf_repo_id == "user/thesis-runs"
+        cfg = load_experiment(parser.parse_args([
+            "train", "--hf-upload", "--hf-repo", "lgputs/RIAYN",
+            "--hf-repo-type", "model",
+        ]))
+        assert cfg.train.hf_repo_type == "model"
         cfg = load_experiment(parser.parse_args(["train"]))
         assert cfg.train.hf_upload is False
+        assert cfg.train.hf_repo_type == "model"
         with tempfile.TemporaryDirectory(prefix="hf-cfg-") as tmp:
             base = ExperimentConfig(
                 output_dir=tmp,
@@ -4297,11 +4310,19 @@ def run_self_tests() -> int:
             ["last.pt", "step_0000001.pt", "config.json"], 1, api=api,
         )
         assert api.kwargs is not None
-        assert api.kwargs["repo_type"] == "dataset"
+        assert api.kwargs["repo_type"] == "model"
         assert api.kwargs["path_in_repo"] == "main"
         assert api.kwargs["allow_patterns"] == [
             "last.pt", "step_0000001.pt", "config.json",
         ]
+        api2 = FakeApi()
+        assert upload_checkpoints_to_hf(
+            "lgputs/RIAYN", "main", "runs/main", ["last.pt"], 1,
+            repo_type="model", api=api2,
+        )
+        assert api2.kwargs is not None
+        assert api2.kwargs["repo_type"] == "model"
+        assert api2.kwargs["repo_id"] == "lgputs/RIAYN"
 
         class BadApi:
             def upload_folder(self, **kwargs: Any) -> None:
@@ -4506,8 +4527,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     hf_group.add_argument(
         "--hf-upload", dest="hf_upload", action="store_true", default=None,
         help="automatically upload each saved checkpoint to a Hugging Face "
-             "dataset repo (requires --hf-repo or train.hf_repo_id, plus a "
-             "write HF_TOKEN)",
+             "dataset or model repo (requires --hf-repo or train.hf_repo_id, "
+             "plus a write HF_TOKEN)",
     )
     hf_group.add_argument(
         "--no-hf-upload", dest="hf_upload", action="store_false", default=None,
@@ -4515,7 +4536,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--hf-repo", type=str, default=None,
-        help="Hugging Face dataset repo id for checkpoint uploads, e.g. USER/thesis-runs",
+        help="Hugging Face repo id for checkpoint uploads, e.g. USER/thesis-runs or USER/RIAYN",
+    )
+    p.add_argument(
+        "--hf-repo-type", choices=["dataset", "model"], default=None,
+        help="Hugging Face repo type for checkpoint uploads (default: dataset)",
     )
     p.add_argument("--compile", action="store_true", help="enable torch.compile")
     p.add_argument("--no-compile", action="store_true")
@@ -4605,6 +4630,8 @@ def load_experiment(args: argparse.Namespace) -> ExperimentConfig:
         cfg.train.hf_upload = bool(args.hf_upload)
     if getattr(args, "hf_repo", None):
         cfg.train.hf_repo_id = args.hf_repo
+    if getattr(args, "hf_repo_type", None):
+        cfg.train.hf_repo_type = args.hf_repo_type
     if args.compile:
         cfg.train.compile = True
     if args.no_compile:
