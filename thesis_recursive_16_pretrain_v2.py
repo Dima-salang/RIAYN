@@ -4260,9 +4260,9 @@ def run_self_tests() -> int:
         assert cfg.train.hf_repo_id == "user/thesis-runs"
         cfg = load_experiment(parser.parse_args([
             "train", "--hf-upload", "--hf-repo", "lgputs/RIAYN",
-            "--hf-repo-type", "model",
+            "--hf-repo-type", "dataset",
         ]))
-        assert cfg.train.hf_repo_type == "model"
+        assert cfg.train.hf_repo_type == "dataset"
         cfg = load_experiment(parser.parse_args(["train"]))
         assert cfg.train.hf_upload is False
         assert cfg.train.hf_repo_type == "model"
