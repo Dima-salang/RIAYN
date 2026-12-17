@@ -5,6 +5,10 @@ network access for the invariant and smoke tests). The original
 `thesis_recursive_16_pretrain.py` is kept only as a reference; it contains live
 credentials. Revoke/rotate those credentials and do not distribute that file.
 
+The concrete thesis experiment sequence, model scales, token budgets, config
+catalog, and copy-paste Colab/Kaggle commands are in
+**[THESIS_EXPERIMENT_PLAN.md](THESIS_EXPERIMENT_PLAN.md)**.
+
 ## What the code implements
 
 Three decoder-only architectures sharing one pre-norm transformer block:
@@ -184,7 +188,10 @@ torchrun --standalone --nproc_per_node=4 \
 
 ## Config files
 
-`--config path.yaml` loads a full `ExperimentConfig`. Example:
+`--config path.yaml` loads a full `ExperimentConfig`. The block below is the
+older 30.94M-parameter / 50k-step example (`configs/recursive_16_pretrain.yaml`);
+the recommended thesis schedule uses the `pilot_*`, `main_*`, and `sft_*`
+configs described in `THESIS_EXPERIMENT_PLAN.md`. Configuration syntax example:
 
 ```yaml
 run_name: recursive-16-pretrain
