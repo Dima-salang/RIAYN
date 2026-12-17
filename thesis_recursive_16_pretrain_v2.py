@@ -174,7 +174,6 @@ import os
 import random
 import re
 import tempfile
-import zlib
 from collections import deque
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
@@ -206,12 +205,17 @@ class DataConfig(BaseModel):
     """Data loading, packing, and holdout configuration.
 
     ``holdout_permille`` defines a deterministic document-level holdout: a
-    document with stable hash bucket below the threshold is used for
-    validation, and training skips it.  This is preferable to consuming the
-    first N training batches as validation (the old behavior), which makes the
-    validation set depend on batch order and silently removes it from
-    training.  For publishable numbers, prefer official validation splits
-    where they exist.
+    document whose content-hash bucket is below the threshold is used for
+    validation, and training skips it.  Content hashing keeps the same
+    document on the same side across reordering, sharding, and stream
+    restarts.  This is preferable to consuming the first N training batches
+    as validation (the old behavior), which makes the validation set depend on
+    batch order and silently removes it from training.  For publishable
+    numbers, prefer official validation splits where they exist.
+
+    ``decontaminate`` optionally removes training documents sharing a word
+    n-gram with the official benchmark splits (see
+    ``build_benchmark_ngram_blocklist``).
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -227,6 +231,15 @@ class DataConfig(BaseModel):
     holdout_permille: int = Field(default=10, ge=0, le=500)
     drop_last: bool = True
     pin_memory: bool = True
+    # Remove training documents that share any word n-gram with the official
+    # benchmark splits used for thesis evaluation.  The blocklist is built from
+    # GSM8K test, COPA validation, BoolQ validation, and RuleTaker test unless
+    # overridden.  Disable for debugging or when offline.
+    decontaminate: bool = True
+    decontaminate_ngram: int = Field(default=13, ge=5, le=50)
+    decontaminate_benchmarks: list[str] = Field(
+        default_factory=lambda: ["gsm8k", "copa", "boolq", "ruletaker"]
+    )
 
     @model_validator(mode="after")
     def _prefetch(self) -> "DataConfig":
@@ -354,7 +367,9 @@ class ModelConfig(BaseModel):
         block = attn + ffn + 2 * d  # two RMSNorm gains
         embed = self.vocab_size * d
         head = 0 if self.tie_embeddings else self.vocab_size * d
-        return embed + block * self.n_layer + d + head
+        # RecursiveLM adds two RMSNorm gains (input and recurrent state).
+        recurrent_norms = 2 * d if self.arch == "recursive" else 0
+        return embed + block * self.n_layer + d + recurrent_norms + head
 
     def kv_cache_bytes(self, seq_len: int, batch_size: int, dtype_bytes: int = 2) -> int:
         """Upper bound for the recurrent KV cache (all steps, all layers)."""
@@ -1166,25 +1181,37 @@ def deep_supervision_loss(
         valid = valid * loss_mask.to(torch.float32)
     n_valid = valid.sum().clamp(min=1.0)
 
-    ce_list: list[torch.Tensor] = []
+    plain_ce_list: list[torch.Tensor] = []
+    train_ce_list: list[torch.Tensor] = []
+    regularized = label_smoothing > 0.0 or z_loss > 0.0
     for logits in step_logits:
-        ce = F.cross_entropy(
-            logits.reshape(-1, vocab),
-            targets.reshape(-1),
-            ignore_index=ignore_index,
-            reduction="none",
-            label_smoothing=label_smoothing,
+        flat_logits = logits.reshape(-1, vocab)
+        flat_targets = targets.reshape(-1)
+        plain_ce = F.cross_entropy(
+            flat_logits, flat_targets, ignore_index=ignore_index,
+            reduction="none", label_smoothing=0.0,
         ).view(b, seq)
-        if z_loss > 0.0:
-            log_z = torch.logsumexp(logits.float(), dim=-1)
-            ce = ce + z_loss * log_z.pow(2)
-        ce_list.append(ce)
+        plain_ce_list.append(plain_ce)
+        if regularized:
+            ce = F.cross_entropy(
+                flat_logits, flat_targets, ignore_index=ignore_index,
+                reduction="none", label_smoothing=label_smoothing,
+            ).view(b, seq)
+            if z_loss > 0.0:
+                log_z = torch.logsumexp(logits.float(), dim=-1)
+                ce = ce + z_loss * log_z.pow(2)
+            train_ce_list.append(ce)
+        else:
+            train_ce_list.append(plain_ce)
 
-    step_losses = torch.stack([(ce * valid).sum() / n_valid for ce in ce_list])
+    train_step_losses = torch.stack([(ce * valid).sum() / n_valid for ce in train_ce_list])
+    plain_step_losses = torch.stack(
+        [(ce * valid).sum() / n_valid for ce in plain_ce_list]
+    ).detach()
 
     if token_weights is not None:
         cce = sum(
-            ((ce * w * valid).sum() for ce, w in zip(ce_list, token_weights)),
+            ((ce * w * valid).sum() for ce, w in zip(train_ce_list, token_weights)),
             start=torch.zeros((), device=targets.device),
         ) / n_valid
         total = cce + (ponder if ponder is not None else 0.0)
@@ -1200,17 +1227,19 @@ def deep_supervision_loss(
             weights = weights / weights.sum()
         else:
             weights = torch.full((depth,), 1.0 / depth, device=targets.device)
-        cce = (weights * step_losses).sum()
+        cce = (weights * train_step_losses).sum()
         total = cce
 
-    final_ce = ce_list[-1]
+    final_plain = plain_ce_list[-1]
     diagnostics = {
         "cce": cce.detach(),
-        "final_cce": step_losses[-1].detach(),
-        "final_cce_sum": (final_ce * valid).sum().detach(),
+        # Diagnostics and validation/perplexity are always unsmoothed NLL;
+        # label smoothing and z-loss only enter the training objective above.
+        "final_cce": plain_step_losses[-1],
+        "final_cce_sum": (final_plain * valid).sum().detach(),
         "cce_sum": (cce * n_valid).detach(),
         "n_valid": n_valid.detach(),
-        "step_losses": step_losses.detach(),
+        "step_losses": plain_step_losses,
         "mean_steps": float(mean_steps if mean_steps is not None else len(step_logits)),
     }
     return total, diagnostics
@@ -1511,6 +1540,12 @@ class RecursiveLM(BaseLM):
     def __init__(self, cfg: ModelConfig, pad_token_id: int):
         super().__init__(cfg, pad_token_id)
         self.blocks = nn.ModuleList([TransformerBlock(cfg) for _ in range(cfg.n_layer)])
+        # Bound the residual stream.  Without these norms, repeatedly adding
+        # y/z into the next block application grows RMS linearly with depth
+        # (~1 -> 500 after 128 applications), so the 0.02-std embedding is
+        # swamped and input conditioning is lost.
+        self.input_norm = RMSNorm(cfg.d_model)
+        self.state_norm = RMSNorm(cfg.d_model)
         self.halt_head: nn.Linear | None = None
         if cfg.use_act:
             self.halt_head = nn.Linear(cfg.d_model, 1, bias=True)
@@ -1523,7 +1558,9 @@ class RecursiveLM(BaseLM):
         sin: torch.Tensor, attention_mask: torch.Tensor | None,
         cache: KVCache | None, prefix: Any, use_cache: bool,
     ) -> torch.Tensor:
-        hidden = hidden + injection
+        # Re-normalize once per block application so the recurrence is bounded
+        # and the injected input remains comparable to the state.
+        hidden = self.state_norm(hidden + injection)
         for idx, block in enumerate(self.blocks):
             hidden = self._run_block(
                 block, hidden, cos, sin, attention_mask, cache, prefix, idx, use_cache
@@ -1533,16 +1570,16 @@ class RecursiveLM(BaseLM):
     def forward(self, input_ids, targets=None, loss_mask=None, attention_mask=None,
                 position_ids=None, use_cache=False, cache=None) -> ModelOutput:
         cfg = self.config
-        hidden = self.dropout(self.embed(input_ids))
+        x = self.input_norm(self.dropout(self.embed(input_ids)))
         cos, sin = self._cos_sin(input_ids.shape[1], position_ids)
-        y = torch.zeros_like(hidden)
-        z = torch.zeros_like(hidden)
+        y = torch.zeros_like(x)
+        z = torch.zeros_like(x)
 
         step_logits: list[torch.Tensor] = []
         act_weights: list[torch.Tensor] = []
         cumulative = torch.zeros(input_ids.shape, device=input_ids.device, dtype=torch.float32)
+        y_rms: list[torch.Tensor] = []
         ponder: torch.Tensor | None = None
-        expected_depth = 0.0
 
         if cfg.use_act and targets is not None:
             valid = (targets != -100).to(torch.float32)
@@ -1560,13 +1597,15 @@ class RecursiveLM(BaseLM):
 
             for inner in range(cfg.max_z_steps):
                 z = self._apply_blocks(
-                    z, y + hidden, cos, sin, attention_mask, cache,
+                    z, y + x, cos, sin, attention_mask, cache,
                     ("y", step, "z", inner), use_cache,
                 )
             y = self._apply_blocks(
                 y, z, cos, sin, attention_mask, cache,
                 ("y", step, "z", cfg.max_z_steps), use_cache,
             )
+            if targets is not None:
+                y_rms.append(y.float().pow(2).mean().sqrt().detach())
 
             # Training needs every depth for deep supervision; ACT inference
             # needs them for the halting mixture.  Plain inference only needs
@@ -1582,11 +1621,11 @@ class RecursiveLM(BaseLM):
                 cumulative = cumulative + w
                 act_weights.append(w)
                 if targets is not None:
-                    expected_depth += float(
-                        (((step + 1) * w * valid).sum() / valid.sum().clamp(min=1.0)).item()
-                    )
-                    if step < cfg.max_y_steps - 1:
-                        ponder = ponder + (p * valid).sum() / valid.sum().clamp(min=1.0)
+                    # ACT ponder cost is the expected halting depth
+                    # sum_t (t+1) * w_t, differentiable through w.  The old
+                    # code summed raw p_t for t<T-1, which is not a depth.
+                    d_t = ((step + 1) * w * valid).sum() / valid.sum().clamp(min=1.0)
+                    ponder = ponder + d_t
 
         if targets is None:
             if cfg.use_act and act_weights:
@@ -1603,7 +1642,12 @@ class RecursiveLM(BaseLM):
             return ModelOutput(logits=logits, loss=None, diagnostics={})
 
         token_weights = act_weights if cfg.use_act else None
-        ponder_scaled = cfg.act_tau * ponder if ponder is not None else None
+        if cfg.use_act and ponder is not None:
+            expected_depth = float(ponder.detach().item())
+            ponder_scaled = cfg.act_tau * ponder
+        else:
+            expected_depth = float(cfg.max_y_steps)
+            ponder_scaled = None
         loss, diag = deep_supervision_loss(
             step_logits, targets, loss_mask, -100,
             mode=cfg.deep_supervision,
@@ -1611,9 +1655,11 @@ class RecursiveLM(BaseLM):
             z_loss=cfg.z_loss,
             token_weights=token_weights,
             ponder=ponder_scaled,
-            mean_steps=(expected_depth if cfg.use_act else cfg.max_y_steps),
+            mean_steps=expected_depth,
         )
         diag["ponder"] = float(ponder_scaled.item()) if ponder_scaled is not None else 0.0
+        diag["expected_depth"] = expected_depth
+        diag["y_rms"] = torch.stack(y_rms) if y_rms else torch.empty(0)
         return ModelOutput(logits=step_logits[-1], loss=loss, diagnostics=diag)
 
 
@@ -1918,23 +1964,60 @@ _validate_weights(PRETRAIN_SPECS, "PRETRAIN_SPECS")
 _validate_weights(SFT_SPECS, "SFT_SPECS")
 
 
-def _stable_bucket(name: str, index: int, permille: int = 1000) -> int:
-    return zlib.crc32(f"{name}:{index}".encode("utf-8")) % permille
+def _doc_bucket(name: str, item: Any, permille: int = 1000) -> int:
+    """Hash the document content, not its stream index.
+
+    Index-based buckets change when a dataset is reordered, when sharding
+    changes (world size / workers), or when a source is restarted.  Content
+    hashing keeps the same document on the same side of the split across
+    those changes.
+    """
+    if isinstance(item, str):
+        key = item
+    else:
+        try:
+            key = json.dumps(
+                item, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+            )
+        except (TypeError, ValueError):
+            key = repr(item)
+    digest = hashlib.blake2b(
+        f"{name}\0{key}".encode("utf-8"), digest_size=8
+    ).digest()
+    return int.from_bytes(digest, "big") % permille
 
 
 def _filtered_source(
     spec: DatasetSpec, split: str, revision: str | None, shard_id: int,
     num_shards: int, seed: int, holdout: bool, holdout_permille: int,
+    decontam_blocklist: frozenset[int] | None = None,
+    decontam_ngram: int = 13,
 ) -> Iterator[Any]:
-    """Deterministic document-level train/validation split by stable hash."""
+    """Deterministic content-hash holdout plus optional n-gram decontamination."""
     stream = spec.factory(
         split=split, revision=revision or spec.revision,
         shard_id=shard_id, num_shards=num_shards, seed=seed,
     )
-    for index, item in enumerate(stream):
-        bucket = _stable_bucket(spec.name, index, 1000)
+    removed = 0
+    for item in stream:
+        if decontam_blocklist and _is_contaminated(
+            item, decontam_ngram, decontam_blocklist
+        ):
+            removed += 1
+            if removed == 1 or removed % 5000 == 0:
+                LOGGER.info(
+                    "Decontamination removed %d document(s) so far from %s",
+                    removed, spec.name,
+                )
+            continue
+        bucket = _doc_bucket(spec.name, item, 1000)
         if (bucket < holdout_permille) == holdout:
             yield item
+    if removed:
+        LOGGER.info(
+            "Decontamination removed %d document(s) total from %s on this pass",
+            removed, spec.name,
+        )
 
 
 class PackedTokenStream:
@@ -1998,6 +2081,7 @@ class TokenMixture(IterableDataset):
         shuffle_buffer: int, seed: int, split: str = "train",
         holdout: bool = False, holdout_permille: int = 10,
         rank: int = 0, world_size: int = 1, tokenizer_batch_size: int = 64,
+        decontam_blocklist: frozenset[int] | None = None, decontam_ngram: int = 13,
     ):
         super().__init__()
         self.specs = list(specs)
@@ -2011,6 +2095,8 @@ class TokenMixture(IterableDataset):
         self.holdout_permille = holdout_permille
         self.rank = rank
         self.world_size = world_size
+        self.decontam_blocklist = decontam_blocklist
+        self.decontam_ngram = int(decontam_ngram)
         self.weights = [s.weight for s in self.specs]
 
     def _streams(self) -> list[Iterator[tuple[torch.Tensor, torch.Tensor]]]:
@@ -2024,6 +2110,7 @@ class TokenMixture(IterableDataset):
             source = _filtered_source(
                 spec, self.split, spec.revision, shard_id, num_shards,
                 self.seed, self.holdout, self.holdout_permille,
+                self.decontam_blocklist, self.decontam_ngram,
             )
             streams.append(iter(PackedTokenStream(
                 source, self.tokenizer, self.seq_len,
@@ -2052,6 +2139,7 @@ class TokenMixture(IterableDataset):
                     source = _filtered_source(
                         spec, self.split, spec.revision, shard_id, num_shards,
                         self.seed, self.holdout, self.holdout_permille,
+                        self.decontam_blocklist, self.decontam_ngram,
                     )
                     streams[idx] = iter(PackedTokenStream(
                         source, self.tokenizer, self.seq_len,
@@ -2081,6 +2169,7 @@ class ChatSFTMixture(IterableDataset):
         shuffle_buffer: int, seed: int, template: ChatTemplate = ChatTemplate(),
         split: str = "train", holdout: bool = False, holdout_permille: int = 10,
         rank: int = 0, world_size: int = 1,
+        decontam_blocklist: frozenset[int] | None = None, decontam_ngram: int = 13,
     ):
         super().__init__()
         self.specs = list(specs)
@@ -2094,12 +2183,15 @@ class ChatSFTMixture(IterableDataset):
         self.holdout_permille = holdout_permille
         self.rank = rank
         self.world_size = world_size
+        self.decontam_blocklist = decontam_blocklist
+        self.decontam_ngram = int(decontam_ngram)
         self.weights = [s.weight for s in self.specs]
 
     def _iter_source(self, spec: DatasetSpec, shard_id: int, num_shards: int) -> Iterator[ChatMessages]:
         yield from _filtered_source(
             spec, self.split, spec.revision, shard_id, num_shards,
             self.seed, self.holdout, self.holdout_permille,
+            self.decontam_blocklist, self.decontam_ngram,
         )
 
     def __iter__(self) -> Iterator[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
@@ -2393,18 +2485,31 @@ def build_dataloaders(
     if data.holdout_permille <= 0:
         raise ValueError("holdout_permille must be > 0 to build a validation split")
 
+    decontam_blocklist: frozenset[int] | None = None
+    if smoke:
+        if data.decontaminate:
+            LOGGER.info("Smoke test: benchmark decontamination disabled (offline)")
+    elif data.decontaminate:
+        decontam_blocklist = build_benchmark_ngram_blocklist(
+            data.decontaminate_benchmarks, data.decontaminate_ngram
+        )
+
     if cfg.train.phase == "pretrain":
         train_ds = TokenMixture(
             text_specs, tokenizer, data.seq_len, data.shuffle_buffer, cfg.train.seed,
             split="train", holdout=False, holdout_permille=data.holdout_permille,
             rank=rank, world_size=world_size,
             tokenizer_batch_size=data.tokenizer_batch_size,
+            decontam_blocklist=decontam_blocklist,
+            decontam_ngram=data.decontaminate_ngram,
         )
         val_ds = TokenMixture(
             text_specs, tokenizer, data.seq_len, data.shuffle_buffer, cfg.train.seed,
             split="train", holdout=True, holdout_permille=data.holdout_permille,
             rank=rank, world_size=world_size,
             tokenizer_batch_size=data.tokenizer_batch_size,
+            decontam_blocklist=decontam_blocklist,
+            decontam_ngram=data.decontaminate_ngram,
         )
         collate = collate_pretrain
     else:
@@ -2412,11 +2517,15 @@ def build_dataloaders(
             chat_specs, tokenizer, data.seq_len, data.shuffle_buffer, cfg.train.seed,
             split="train", holdout=False, holdout_permille=data.holdout_permille,
             rank=rank, world_size=world_size,
+            decontam_blocklist=decontam_blocklist,
+            decontam_ngram=data.decontaminate_ngram,
         )
         val_ds = ChatSFTMixture(
             chat_specs, tokenizer, data.seq_len, data.shuffle_buffer, cfg.train.seed,
             split="train", holdout=True, holdout_permille=data.holdout_permille,
             rank=rank, world_size=world_size,
+            decontam_blocklist=decontam_blocklist,
+            decontam_ngram=data.decontaminate_ngram,
         )
         collate = functools.partial(
             collate_sft, seq_len=data.seq_len, pad_id=int(tokenizer.pad_token_id)
@@ -2503,6 +2612,100 @@ def load_benchmark(bench: Benchmark, seed: int = 0) -> Iterator[Any]:
     )
 
 
+_WORD_RE = re.compile(r"\w+", flags=re.UNICODE)
+
+
+def _item_text(item: Any) -> str:
+    """Extract searchable text from a text row or a chat-message list."""
+    if isinstance(item, str):
+        return item
+    if isinstance(item, list):
+        parts = []
+        for message in item:
+            if isinstance(message, dict):
+                parts.append(str(message.get("content", "")))
+            else:
+                parts.append(str(message))
+        return "\n".join(parts)
+    if isinstance(item, dict):
+        if "text" in item:
+            return str(item["text"])
+        return "\n".join(str(value) for value in item.values())
+    return str(item)
+
+
+def _ngram_hash(gram: str) -> int:
+    return int.from_bytes(
+        hashlib.blake2b(gram.encode("utf-8"), digest_size=8).digest(),
+        "big",
+    )
+
+
+def _ngram_hashes(text: str, n: int) -> set[int]:
+    words = _WORD_RE.findall(text.lower())
+    if len(words) < n:
+        return set()
+    return {
+        _ngram_hash(" ".join(words[i:i + n]))
+        for i in range(len(words) - n + 1)
+    }
+
+
+def _is_contaminated(
+    item: Any, n: int, blocklist: frozenset[int] | set[int]
+) -> bool:
+    words = _WORD_RE.findall(_item_text(item).lower())
+    if len(words) < n:
+        return False
+    for i in range(len(words) - n + 1):
+        if _ngram_hash(" ".join(words[i:i + n])) in blocklist:
+            return True
+    return False
+
+
+def build_benchmark_ngram_blocklist(
+    benchmark_names: Sequence[str], n: int = 13
+) -> frozenset[int]:
+    """Build a word-n-gram hash blocklist from official benchmark splits.
+
+    A training document containing any matching n-gram is removed.  The
+    default is 13 words, which is long enough to avoid removing ordinary
+    domain phrases while catching copied questions, passages, and solutions.
+    The function performs network I/O and is therefore never called by the
+    offline self-tests or smoke tests.
+    """
+    if not benchmark_names:
+        raise ValueError("decontaminate_benchmarks must not be empty")
+    if n < 5:
+        raise ValueError("decontaminate_ngram must be >= 5")
+    block: set[int] = set()
+    source_rows: dict[str, int] = {}
+    for name in benchmark_names:
+        if name not in BENCHMARKS:
+            raise ValueError(f"Unknown benchmark for decontamination: {name}")
+        bench = BENCHMARKS[name]
+        if bench.task_type == "lm":
+            raise ValueError(
+                f"Decontamination of LM benchmark {name!r} requires a "
+                "document-level corpus; remove it from decontaminate_benchmarks"
+            )
+        rows = 0
+        try:
+            for row in load_benchmark(bench):
+                block.update(_ngram_hashes(_item_text(row), n))
+                rows += 1
+        except Exception as exc:
+            raise RuntimeError(
+                f"Failed to build decontamination blocklist for {name!r}: {exc}"
+            ) from exc
+        source_rows[name] = rows
+    LOGGER.info(
+        "Decontamination blocklist: %d %d-gram hashes from %s",
+        len(block), n, source_rows,
+    )
+    return frozenset(block)
+
+
 # ---------------------------------------------------------------------------
 # Answer extraction and statistics
 # ---------------------------------------------------------------------------
@@ -2550,12 +2753,29 @@ def parse_number(text: str | None) -> Fraction | None:
     s = s.rstrip(".")
     if not s:
         return None
+    def _decimal(token: str) -> Decimal | None:
+        try:
+            d = Decimal(token)
+        except (InvalidOperation, ValueError, OverflowError):
+            return None
+        # Decimal("Infinity")/("NaN") parse successfully but are not finite;
+        # Fraction(Decimal("Infinity")) raises OverflowError.  Bound the
+        # base-10 exponent so an answer like "1e999999999" cannot allocate a
+        # gigantic integer.
+        if not d.is_finite() or abs(d.adjusted()) > 30:
+            return None
+        return d
+
     try:
         if "/" in s and s.count("/") == 1:
-            num, den = s.split("/")
-            return Fraction(Decimal(num.strip())) / Fraction(Decimal(den.strip()))
-        return Fraction(Decimal(s))
-    except (InvalidOperation, ValueError, ZeroDivisionError):
+            num_s, den_s = s.split("/")
+            num, den = _decimal(num_s.strip()), _decimal(den_s.strip())
+            if num is None or den is None or den == 0:
+                return None
+            return Fraction(num) / Fraction(den)
+        d = _decimal(s)
+        return Fraction(d) if d is not None else None
+    except (InvalidOperation, ValueError, ZeroDivisionError, OverflowError):
         return None
 
 
@@ -2571,10 +2791,18 @@ def math_equal(prediction: str | None, target: str | None) -> bool:
 
 def extract_choice(text: str) -> int | None:
     segment = extract_after_think(text)
-    matches = re.findall(r"(?:option|choice)?\s*([01])\b", segment, flags=re.IGNORECASE)
+    # Require an explicit option/choice label; a bare 0/1 inside reasoning
+    # (or arithmetic) is not a COPA answer.
+    matches = re.findall(r"\b(?:option|choice)\s*([01])\b", segment, flags=re.IGNORECASE)
     if matches:
         return int(matches[-1])
-    matches = re.findall(r"(?:option|choice)\s*([01])\b", text, flags=re.IGNORECASE)
+    # Fallback: a line that is only "0", "1", "(0)", "1.", etc.
+    matches = re.findall(
+        r"^\s*\(?([01])\)?\s*\.?\s*$", segment, flags=re.IGNORECASE | re.MULTILINE
+    )
+    if matches:
+        return int(matches[-1])
+    matches = re.findall(r"\b(?:option|choice)\s*([01])\b", text, flags=re.IGNORECASE)
     return int(matches[-1]) if matches else None
 
 
@@ -2601,12 +2829,13 @@ def wilson_interval(successes: int, n: int, z: float = 1.959963984540054) -> tup
     return (max(0.0, centre - half), min(1.0, centre + half))
 
 
-def mcnemar_test(pred_a: str | Path, pred_b: str | Path) -> dict[str, float]:
+def mcnemar_test(pred_a: str | Path, pred_b: str | Path) -> dict[str, Any]:
     """Paired McNemar test between two prediction JSONL files.
 
     Rows are aligned by ``id``.  ``b`` is A-correct/B-wrong; ``c`` is
-    A-wrong/B-correct.  The continuity-corrected chi-square statistic has one
-    degree of freedom; ``erfc(sqrt(x/2))`` is its survival function.
+    A-wrong/B-correct.  For >= 25 discordant pairs the continuity-corrected
+    chi-square statistic (with the correction floored at zero) is used; for
+    fewer pairs an exact two-sided binomial test is more reliable.
     """
     def load(path: str | Path) -> dict[str, bool]:
         out = {}
@@ -2623,12 +2852,22 @@ def mcnemar_test(pred_a: str | Path, pred_b: str | Path) -> dict[str, float]:
     n10 = sum(1 for i in ids if not a[i] and b[i])
     discordant = n01 + n10
     if discordant == 0:
-        return {"n": len(ids), "b": n01, "c": n10, "statistic": 0.0, "p_value": 1.0}
-    statistic = (abs(n01 - n10) - 1.0) ** 2 / discordant
-    p_value = math.erfc(math.sqrt(max(0.0, statistic) / 2.0))
+        return {
+            "n": len(ids), "b": n01, "c": n10, "statistic": 0.0,
+            "p_value": 1.0, "method": "none",
+        }
+    statistic = max(abs(n01 - n10) - 1.0, 0.0) ** 2 / discordant
+    if discordant < 25:
+        tail = sum(math.comb(discordant, k) for k in range(min(n01, n10) + 1))
+        p_value = min(1.0, 2.0 * tail / (2 ** discordant))
+        method = "exact_binomial"
+    else:
+        p_value = math.erfc(math.sqrt(max(0.0, statistic) / 2.0))
+        method = "chi2_continuity_corrected"
     return {
         "n": float(len(ids)), "b": float(n01), "c": float(n10),
         "statistic": float(statistic), "p_value": float(p_value),
+        "method": method,
     }
 
 
@@ -2637,34 +2876,44 @@ def mcnemar_test(pred_a: str | Path, pred_b: str | Path) -> dict[str, float]:
 # ---------------------------------------------------------------------------
 
 
-def _encode_lm_example(tokenizer: Any, text: str, seq_len: int) -> tuple[torch.Tensor, torch.Tensor] | None:
-    ids = tokenizer(
-        text, add_special_tokens=False, return_attention_mask=False,
-        truncation=True, max_length=seq_len + 1,
-    )["input_ids"]
+def _render_chat_text(messages: ChatMessages, template: ChatTemplate = ChatTemplate()) -> str:
+    """Render chat messages with the same role prefixes used in training."""
+    parts: list[str] = []
+    for msg in messages:
+        role, content = msg["role"], str(msg["content"])
+        if role == "system":
+            parts.append(template.system_prefix + content)
+        elif role == "user":
+            parts.append(template.user_prefix + content)
+        elif role == "assistant":
+            parts.append(template.assistant_prefix + content)
+        else:
+            raise ValueError(f"Unknown role: {role}")
+    return template.turn_sep.join(parts)
+
+
+def _lm_loss_from_ids(
+    raw: nn.Module, ids: Sequence[int], cfg: ExperimentConfig, device: torch.device
+) -> tuple[float, float, int]:
+    """Sum NLL and supervised token count over strided, non-overlapping windows."""
     if len(ids) < 2:
-        return None
-    ids = ids[: seq_len + 1]
-    return torch.tensor(ids[:-1]), torch.tensor(ids[1:])
-
-
-def _encode_chat_example(
-    tokenizer: Any, messages: ChatMessages, seq_len: int
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int] | None:
-    """Return input/target/mask/prompt_len for teacher-forced scoring."""
-    prompt = encode_prompt(messages[:-1], tokenizer)
-    answer = str(messages[-1]["content"])
-    answer_ids = tokenizer(answer, add_special_tokens=False, return_attention_mask=False)["input_ids"]
-    full = prompt + list(answer_ids) + [int(tokenizer.eos_token_id)]
-    if len(full) < 2 or len(prompt) == 0:
-        return None
-    if len(full) > seq_len + 1:
-        return None
-    mask = [0] * len(prompt) + [1] * (len(answer_ids) + 1)
-    return (
-        torch.tensor(full[:-1]), torch.tensor(full[1:]),
-        torch.tensor(mask[1:], dtype=torch.float32), len(prompt),
-    )
+        return 0.0, 0.0, 0
+    window = max(1, int(cfg.model.max_seq_len))
+    total_nll = 0.0
+    total_tokens = 0.0
+    windows = 0
+    for start in range(0, len(ids) - 1, window):
+        chunk = list(ids[start:start + window + 1])
+        if len(chunk) < 2:
+            break
+        inputs = torch.tensor(chunk[:-1], dtype=torch.long, device=device)
+        targets = torch.tensor(chunk[1:], dtype=torch.long, device=device)
+        with autocast_context(device, cfg.train.precision):
+            out = raw(inputs[None], targets=targets[None], attention_mask=None)
+        total_nll += float(out.diagnostics["final_cce_sum"].item())
+        total_tokens += float(out.diagnostics["n_valid"].item())
+        windows += 1
+    return total_nll, total_tokens, windows
 
 
 def _target_from_messages(messages: ChatMessages, task_type: str) -> Any:
@@ -2710,87 +2959,159 @@ def evaluate_benchmark(
 ) -> dict[str, Any]:
     """Evaluate one benchmark on its official split.
 
-    Loss is computed teacher-forced over the answer only (prompt tokens are
-    masked), so it measures the conditional answer distribution.  For LM
-    benchmarks the loss is over all tokens.  Generation is greedy by default
-    (``eval_temperature=0``) for reproducibility; set a positive temperature
-    only if you intend to study sampling variance.
+    Every row of the official split counts in the accuracy denominator:
+    prompt-too-long or unparseable rows are wrong, not silently skipped.
+    Generation runs whenever the prompt fits; teacher-forced answer loss is
+    reported only when prompt + gold answer + EOS fits.  WikiText-103 test is
+    scored with strided windows over the concatenated split, reporting both
+    token-level loss/PPL and bits-per-byte.
     """
     raw = unwrap_model(model)
     was_training = raw.training
     raw.eval()
     rows: list[dict[str, Any]] = []
     skipped = 0
+    n_total = 0
     limit = cfg.eval_limit if limit is None else limit
     stream = load_benchmark(benchmark, seed=cfg.train.seed)
     try:
+        if benchmark.task_type == "lm" and benchmark.name == "wikitext":
+            texts: list[str] = []
+            for index, row in enumerate(stream):
+                if limit is not None and index >= limit:
+                    break
+                n_total += 1
+                if isinstance(row, str):
+                    texts.append(row)
+                elif isinstance(row, dict):
+                    texts.append(str(row.get("text", "")))
+                else:
+                    texts.append(_render_chat_text(row))
+            text = "\n".join(texts)
+            ids = _encode(tokenizer, text)
+            total_nll, total_tokens, windows = _lm_loss_from_ids(raw, ids, cfg, device)
+            mean_loss = total_nll / max(total_tokens, 1.0)
+            n_bytes = len(text.encode("utf-8"))
+            bpb = total_nll / (math.log(2.0) * n_bytes) if n_bytes else None
+            result = {
+                "benchmark": benchmark.name, "n": windows, "n_total": n_total,
+                "skipped": 0, "coverage": 1.0 if n_total else 0.0,
+                "tokens": total_tokens, "bytes": n_bytes,
+                "loss": mean_loss, "ppl": math.exp(min(mean_loss, 20.0)),
+                "bpb": bpb, "accuracy": None, "ci_low": None, "ci_high": None,
+                "invalid_rate": None,
+                "predictions": str(output_jsonl) if output_jsonl else None,
+            }
+            if output_jsonl is not None:
+                path = Path(output_jsonl)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(
+                    json.dumps(result, ensure_ascii=False) + "\n", encoding="utf-8"
+                )
+            return result
+
         for index, row in enumerate(stream):
             if limit is not None and index >= limit:
                 break
+            n_total += 1
             record: dict[str, Any] = {"id": f"{benchmark.name}-{index}"}
             if benchmark.task_type == "lm":
-                text = row if isinstance(row, str) else str(row.get("text", ""))
-                encoded = _encode_lm_example(tokenizer, text, cfg.data.seq_len)
-                if encoded is None:
+                if isinstance(row, str):
+                    text = row
+                    ids = _encode(tokenizer, text)
+                elif isinstance(row, dict):
+                    text = str(row.get("text", ""))
+                    ids = _encode(tokenizer, text)
+                else:
+                    messages = row
+                    text = _render_chat_text(messages)
+                    ids = _encode(tokenizer, text)
+                total_nll, total_tokens, windows = _lm_loss_from_ids(raw, ids, cfg, device)
+                if total_tokens <= 0:
                     skipped += 1
                     continue
-                input_ids, targets = encoded
-                with autocast_context(device, cfg.train.precision):
-                    out = raw(
-                        input_ids[None].to(device), targets=targets[None].to(device),
-                        attention_mask=None,
-                    )
-                n = float(out.diagnostics["n_valid"].item())
-                loss_sum = float(out.diagnostics["final_cce_sum"].item())
                 record.update({
-                    "loss": loss_sum / max(n, 1.0), "nll": loss_sum,
-                    "tokens": n, "correct": None, "prediction": None,
-                    "target": None, "invalid": None,
+                    "loss": total_nll / total_tokens, "nll": total_nll,
+                    "tokens": total_tokens, "windows": windows,
+                    "bytes": len(text.encode("utf-8")),
+                    "correct": None, "prediction": None, "target": None,
+                    "invalid": None, "error": None,
                 })
                 rows.append(record)
                 continue
 
             messages = row
             target = _target_from_messages(messages, benchmark.task_type)
-            encoded = _encode_chat_example(tokenizer, messages, cfg.data.seq_len)
-            if encoded is None:
+            prompt_ids_list = encode_prompt(messages[:-1], tokenizer)
+            prompt_len = len(prompt_ids_list)
+            if prompt_len == 0 or prompt_len >= cfg.model.max_seq_len:
                 skipped += 1
-                continue
-            input_ids, targets, mask, prompt_len = encoded
-            prompt_ids = input_ids[:prompt_len]
-            if prompt_len >= cfg.model.max_seq_len:
-                skipped += 1
+                record.update({
+                    "loss": None, "nll": None, "tokens": 0.0,
+                    "prompt": decode_tokens(tokenizer, prompt_ids_list),
+                    "prediction": None, "target": target, "correct": False,
+                    "invalid": True,
+                    "error": "prompt_too_long" if prompt_len else "empty_prompt",
+                })
+                rows.append(record)
                 continue
 
-            with autocast_context(device, cfg.train.precision):
-                out = raw(
-                    input_ids[None].to(device), targets=targets[None].to(device),
-                    loss_mask=mask[None].to(device),
-                    attention_mask=torch.ones_like(input_ids)[None].to(device),
+            # Loss is teacher-forced over the answer only, and only when the
+            # complete prompt + answer + EOS fits.  Generation still proceeds
+            # whenever the prompt itself fits.
+            answer_ids = _encode(tokenizer, str(messages[-1]["content"]))
+            full = prompt_ids_list + list(answer_ids) + [int(tokenizer.eos_token_id)]
+            loss_sum: float | None = None
+            n = 0.0
+            if 2 <= len(full) <= cfg.model.max_seq_len + 1:
+                input_ids = torch.tensor(full[:-1], dtype=torch.long)
+                targets = torch.tensor(full[1:], dtype=torch.long)
+                mask = torch.tensor(
+                    [0] * prompt_len + [1] * (len(answer_ids) + 1),
+                    dtype=torch.float32,
+                )[1:]
+                with autocast_context(device, cfg.train.precision):
+                    out = raw(
+                        input_ids[None].to(device), targets=targets[None].to(device),
+                        loss_mask=mask[None].to(device),
+                        attention_mask=torch.ones_like(input_ids)[None].to(device),
+                    )
+                n = float(out.diagnostics["n_valid"].item())
+                loss_sum = float(out.diagnostics["final_cce_sum"].item())
+
+            max_new = min(benchmark.max_new_tokens, cfg.model.max_seq_len - prompt_len)
+            prediction = None
+            continuation = ""
+            error: str | None = None
+            if max_new <= 0:
+                error = "no_generation_budget"
+            else:
+                prompt_tensor = torch.tensor(
+                    prompt_ids_list, dtype=torch.long, device=device
+                )[None]
+                generated = raw.generate(
+                    prompt_tensor, max_new_tokens=max_new,
+                    eos_id=int(tokenizer.eos_token_id),
+                    temperature=cfg.eval_temperature,
+                    top_k=None if cfg.eval_temperature <= 0 else 50,
+                    top_p=None if cfg.eval_temperature <= 0 else 0.9,
                 )
-            n = float(out.diagnostics["n_valid"].item())
-            loss_sum = float(out.diagnostics["final_cce_sum"].item())
-
-            generated = raw.generate(
-                prompt_ids[None].to(device),
-                max_new_tokens=min(
-                    benchmark.max_new_tokens,
-                    cfg.model.max_seq_len - prompt_len,
-                ),
-                eos_id=int(tokenizer.eos_token_id),
-                temperature=cfg.eval_temperature,
-                top_k=None if cfg.eval_temperature <= 0 else 50,
-                top_p=None if cfg.eval_temperature <= 0 else 0.9,
+                continuation = decode_tokens(tokenizer, generated[0, prompt_len:].tolist())
+                prediction = _prediction_from_text(continuation, benchmark.task_type)
+            if target is None and error is None:
+                error = "missing_target"
+            correct = (
+                _is_correct(prediction, target, benchmark.task_type)
+                if error is None else False
             )
-            continuation = decode_tokens(tokenizer, generated[0, prompt_len:].tolist())
-            prediction = _prediction_from_text(continuation, benchmark.task_type)
-            correct = _is_correct(prediction, target, benchmark.task_type)
             record.update({
-                "loss": loss_sum / max(n, 1.0), "nll": loss_sum,
-                "tokens": n, "prompt": decode_tokens(tokenizer, prompt_ids),
+                "loss": (loss_sum / n) if loss_sum is not None and n > 0 else None,
+                "nll": loss_sum, "tokens": n,
+                "prompt": decode_tokens(tokenizer, prompt_ids_list),
                 "prediction": prediction, "target": target,
                 "raw_prediction": continuation, "correct": correct,
-                "invalid": prediction is None,
+                "invalid": prediction is None or target is None,
+                "error": error,
             })
             rows.append(record)
     finally:
@@ -2803,26 +3124,33 @@ def evaluate_benchmark(
             for record in rows:
                 fh.write(json.dumps(record, ensure_ascii=False) + "\n")
 
-    total_tokens = sum(r.get("tokens", 0.0) for r in rows)
-    total_nll = sum(r.get("nll", 0.0) for r in rows)
+    total_tokens = sum(r.get("tokens") or 0.0 for r in rows)
+    total_nll = sum(r.get("nll") or 0.0 for r in rows)
     mean_loss = total_nll / max(total_tokens, 1.0)
 
     if benchmark.task_type == "lm":
+        total_bytes = sum(r.get("bytes") or 0 for r in rows)
+        bpb = total_nll / (math.log(2.0) * total_bytes) if total_bytes else None
         return {
-            "benchmark": benchmark.name, "n": len(rows), "skipped": skipped,
-            "loss": mean_loss, "ppl": math.exp(min(mean_loss, 20.0)),
+            "benchmark": benchmark.name, "n": len(rows), "n_total": n_total,
+            "skipped": skipped, "coverage": len(rows) / max(n_total, 1),
+            "loss": mean_loss, "ppl": math.exp(min(mean_loss, 20.0)), "bpb": bpb,
             "accuracy": None, "ci_low": None, "ci_high": None,
-            "invalid_rate": None, "predictions": str(output_jsonl) if output_jsonl else None,
+            "invalid_rate": None,
+            "predictions": str(output_jsonl) if output_jsonl else None,
         }
 
-    valid_rows = [r for r in rows if r.get("correct") is not None]
-    correct = sum(1 for r in valid_rows if r["correct"])
-    n = len(valid_rows)
+    correct = sum(1 for r in rows if r.get("correct") is True)
+    n = len(rows)
     accuracy = correct / n if n else 0.0
     low, high = wilson_interval(correct, n)
-    invalid = sum(1 for r in valid_rows if r.get("invalid"))
+    invalid = sum(1 for r in rows if r.get("invalid"))
+    errors = sum(1 for r in rows if r.get("error") is not None)
+    prompt_too_long = sum(1 for r in rows if r.get("error") == "prompt_too_long")
     return {
-        "benchmark": benchmark.name, "n": n, "skipped": skipped,
+        "benchmark": benchmark.name, "n": n, "n_total": n_total,
+        "skipped": errors, "coverage": (n - errors) / n if n else 0.0,
+        "prompt_too_long": prompt_too_long,
         "accuracy": accuracy, "ci_low": low, "ci_high": high,
         "invalid_rate": invalid / n if n else 0.0,
         "loss": mean_loss, "ppl": math.exp(min(mean_loss, 20.0)),
@@ -2850,13 +3178,18 @@ def run_evaluation(
         results[name] = result
         if result["accuracy"] is not None:
             LOGGER.info(
-                "%s: acc %.4f [%.4f, %.4f], invalid %.3f, n=%d, skipped=%d",
+                "%s: acc %.4f [%.4f, %.4f], invalid %.3f, n=%d/%d, coverage=%.3f, skipped=%d",
                 name, result["accuracy"], result["ci_low"], result["ci_high"],
-                result["invalid_rate"], result["n"], result["skipped"],
+                result["invalid_rate"], result["n"], result["n_total"],
+                result["coverage"], result["skipped"],
             )
         else:
-            LOGGER.info("%s: loss %.4f, ppl %.2f, n=%d, skipped=%d",
-                        name, result["loss"], result["ppl"], result["n"], result["skipped"])
+            LOGGER.info(
+                "%s: loss %.4f, ppl %.2f, bpb=%s, n=%d/%d, skipped=%d",
+                name, result["loss"], result["ppl"],
+                f"{result['bpb']:.4f}" if result.get("bpb") is not None else "n/a",
+                result["n"], result["n_total"], result["skipped"],
+            )
     summary_path = out_dir / "eval_summary.json"
     summary_path.parent.mkdir(parents=True, exist_ok=True)
     summary_path.write_text(json.dumps(results, indent=2), encoding="utf-8")
@@ -2967,6 +3300,32 @@ def unwrap_model(model: nn.Module) -> nn.Module:
     if hasattr(raw, "_orig_mod"):
         raw = raw._orig_mod
     return raw
+
+
+def _reduce_sum_scalar(value: float, device: torch.device, world_size: int) -> float:
+    """All-reduce a Python scalar sum when running under torch.distributed."""
+    if (
+        world_size <= 1
+        or not torch.distributed.is_available()
+        or not torch.distributed.is_initialized()
+    ):
+        return float(value)
+    tensor = torch.tensor([float(value)], dtype=torch.float64, device=device)
+    torch.distributed.all_reduce(tensor, op=torch.distributed.ReduceOp.SUM)
+    return float(tensor.item())
+
+
+def _reduce_max_flag(flag: bool, device: torch.device, world_size: int) -> bool:
+    """All-reduce a boolean OR as MAX so every rank makes the same skip decision."""
+    if (
+        world_size <= 1
+        or not torch.distributed.is_available()
+        or not torch.distributed.is_initialized()
+    ):
+        return bool(flag)
+    tensor = torch.tensor([1.0 if flag else 0.0], dtype=torch.float32, device=device)
+    torch.distributed.all_reduce(tensor, op=torch.distributed.ReduceOp.MAX)
+    return bool(tensor.item())
 
 
 class Logger:
@@ -3258,9 +3617,6 @@ class Trainer:
         train = self.cfg.train
         accum = self.cfg.data.grad_accum
         self.model.train()
-        # Create the stream once: the resume path advances this iterator rather
-        # than a throw-away copy (a bug that made fast-forwarding a no-op).
-        data_iter = iter(self.train_loader)
 
         if train.resume:
             last = Path(self.cfg.output_dir) / self.cfg.run_name / "last.pt"
@@ -3268,36 +3624,46 @@ class Trainer:
                 self.step = self.load(last, reset_optimizer=train.reset_optimizer)
                 skip = self.step * accum
                 # Streaming sources have no cheap seek.  Replaying hundreds of
-                # thousands of batches can take longer than the remaining run,
-                # so replay only a short prefix and be explicit about the loss
-                # of bit-exact data order.
+                # thousands of batches can take longer than the remaining run.
                 replay_cap = 2_000
                 if 0 < skip <= replay_cap:
+                    data_iter = iter(self.train_loader)
                     LOGGER.info("Fast-forwarding the stream by %d microbatches", skip)
                     for _ in range(skip):
                         try:
                             next(data_iter)
                         except StopIteration:
                             data_iter = iter(self.train_loader)
-                elif skip:
-                    LOGGER.warning(
-                        "Resuming at step %d: skipping %d microbatches is too "
-                        "expensive for streaming data; the input stream restarts "
-                        "from its current shard position (weights, optimizer, "
-                        "scheduler, scaler, and RNG are restored).",
-                        self.step, skip,
-                    )
+                else:
+                    if skip:
+                        # Re-seed the shuffle order with the restored step so a
+                        # multi-session run does not replay the first documents
+                        # every time.  Holdout is content-hashed, so changing
+                        # the shuffle seed does not move validation documents.
+                        dataset = getattr(self.train_loader, "dataset", None)
+                        if dataset is not None and hasattr(dataset, "seed"):
+                            dataset.seed = int(train.seed) + int(self.step) * 1009
+                        LOGGER.warning(
+                            "Resuming at step %d: replaying %d microbatches is too "
+                            "expensive for streaming data; restarting the stream "
+                            "with a step-derived shuffle seed (weights, optimizer, "
+                            "scheduler, scaler, and RNG were restored, but exact "
+                            "data order is not preserved).",
+                            self.step, skip,
+                        )
+                    data_iter = iter(self.train_loader)
             else:
                 LOGGER.warning("resume=True but %s does not exist; starting fresh", last)
+                data_iter = iter(self.train_loader)
         elif self.cfg.init_checkpoint:
             # Phase transition: weights only, fresh optimizer/scheduler/step.
-            # Carrying the pretraining optimizer state into SFT is rarely
-            # desirable and was the source of the old step-counter confusion.
             self.load(self.cfg.init_checkpoint, reset_optimizer=True)
             self.step = 0
             LOGGER.info("Initialized weights from %s (fresh optimizer)", self.cfg.init_checkpoint)
+            data_iter = iter(self.train_loader)
+        else:
+            data_iter = iter(self.train_loader)
 
-        micro = 0
         attempts = 0
         run_loss = run_cce = run_final = 0.0
         run_loss_n = run_final_n = 0.0
@@ -3307,7 +3673,11 @@ class Trainer:
 
         pbar = tqdm_range(train.steps - self.step, "train", initial=self.step, total=train.steps)
         while self.step < train.steps:
-            if micro < accum:
+            # Prefetch one accumulation window.  SFT microbatches can have very
+            # different supervised-token counts, so the window is weighted by
+            # the global token count rather than by microbatch.
+            micro_batches: list[tuple[dict[str, torch.Tensor], float]] = []
+            while len(micro_batches) < accum:
                 try:
                     batch = next(data_iter)
                 except StopIteration:
@@ -3317,11 +3687,28 @@ class Trainer:
                 if attempts > accum * 20:
                     raise RuntimeError("Too many consecutive unusable batches")
                 batch = self._move(batch)
+                valid = batch["targets"] != -100
+                loss_mask = batch.get("loss_mask")
+                if loss_mask is not None:
+                    valid = valid & (loss_mask > 0)
+                micro_batches.append((batch, float(valid.sum().item())))
 
-                # DDP: skip the all-reduce on all but the final microbatch.
+            local_n = sum(n for _, n in micro_batches)
+            global_n = _reduce_sum_scalar(local_n, self.device, self.world_size)
+            if global_n <= 0.0:
+                self.bad_steps += 1
+                self.optimizer.zero_grad(set_to_none=True)
+                attempts = 0
+                LOGGER.warning("Accumulation window has no supervised tokens; skipping")
+                if self.bad_steps >= 10:
+                    raise RuntimeError("Ten empty/non-finite windows; aborting")
+                continue
+
+            any_bad = False
+            for mi, (batch, n_local) in enumerate(micro_batches):
                 sync_context = (
                     self.model.no_sync()
-                    if micro < accum - 1 and hasattr(self.model, "no_sync")
+                    if mi < accum - 1 and hasattr(self.model, "no_sync")
                     else contextlib.nullcontext()
                 )
                 with sync_context:
@@ -3332,20 +3719,17 @@ class Trainer:
                             attention_mask=batch.get("attention_mask"),
                         )
                         loss = out.loss
-                    # Backward must run inside no_sync too: DDP decides whether
-                    # to all-reduce when the backward hooks fire.
-                    if loss is not None and torch.isfinite(loss).all():
-                        self.scaler.scale(loss / accum).backward()
+                    bad_local = loss is None or not bool(torch.isfinite(loss).all())
+                    loss_scaled = None
+                    if not bad_local:
+                        # Global token mean: local CE sum / all-reduced token
+                        # count, times world_size because DDP averages grads.
+                        loss_scaled = loss * (n_local / global_n) * self.world_size
+                    if _reduce_max_flag(bad_local, self.device, self.world_size):
+                        any_bad = True
+                        break
+                    self.scaler.scale(loss_scaled).backward()
 
-                if loss is None or not torch.isfinite(loss).all():
-                    self.bad_steps += 1
-                    LOGGER.warning("Non-finite loss at step %d; skipping microbatch", self.step)
-                    self.optimizer.zero_grad(set_to_none=True)
-                    micro = 0
-                    attempts = 0
-                    if self.bad_steps >= 10:
-                        raise RuntimeError("Ten non-finite losses; aborting")
-                    continue
                 with torch.no_grad():
                     n = float(out.diagnostics["n_valid"].item())
                     run_loss += float(loss.item()) * n
@@ -3354,8 +3738,16 @@ class Trainer:
                     run_loss_n += n
                     run_final_n += n
                     run_step_losses.append(float(out.diagnostics["step_losses"][-1].item()))
-                micro += 1
-                pbar.set_postfix(loss=f"{run_final / max(run_final_n, 1):.4f}", step=self.step)
+            if any_bad:
+                self.bad_steps += 1
+                self.optimizer.zero_grad(set_to_none=True)
+                attempts = 0
+                LOGGER.warning(
+                    "Non-finite loss in accumulation window at step %d; skipping window on all ranks",
+                    self.step,
+                )
+                if self.bad_steps >= 10:
+                    raise RuntimeError("Ten non-finite accumulation windows; aborting")
                 continue
 
             # ---- optimizer step ----
@@ -3363,13 +3755,23 @@ class Trainer:
             grad_norm = float(torch.nn.utils.clip_grad_norm_(
                 self.model.parameters(), max_norm=train.grad_clip or float("inf")
             ).item())
-            if not math.isfinite(grad_norm):
+            grad_bad = _reduce_max_flag(
+                not math.isfinite(grad_norm), self.device, self.world_size
+            )
+            layer_gnorms: dict[str, float] = {}
+            if not grad_bad and train.log_layer_gnorms:
+                # Capture before zero_grad(set_to_none=True) clears the grads.
+                for name, param in self.raw_model.named_parameters():
+                    if param.grad is not None and param.ndim >= 2 and name.endswith("weight"):
+                        layer_gnorms[name] = float(param.grad.norm())
+            if grad_bad:
                 self.bad_steps += 1
                 self.optimizer.zero_grad(set_to_none=True)
                 self.scaler.update()
-                micro = 0
                 attempts = 0
-                LOGGER.warning("Non-finite grad norm at step %d; skipping update", self.step)
+                LOGGER.warning(
+                    "Non-finite grad norm at step %d; skipping update on all ranks", self.step
+                )
                 if self.bad_steps >= 10:
                     raise RuntimeError("Ten non-finite updates; aborting")
                 continue
@@ -3380,7 +3782,6 @@ class Trainer:
             self.scheduler.step()
             self.step += 1
             self.bad_steps = 0
-            micro = 0
             attempts = 0
             pbar.update(1)
 
@@ -3404,14 +3805,14 @@ class Trainer:
                     self.step, train.steps, metrics["train/loss"], metrics["train/final_cce"],
                     metrics["train/ppl"], lr, grad_norm, fmt_int(tokens),
                 )
+                if layer_gnorms:
+                    self.logger.log(
+                        {f"grad/{name}": value for name, value in layer_gnorms.items()},
+                        self.step,
+                    )
                 run_loss = run_cce = run_final = 0.0
                 run_loss_n = run_final_n = 0.0
                 run_step_losses.clear()
-
-                if train.log_layer_gnorms:
-                    for name, param in self.raw_model.named_parameters():
-                        if param.grad is not None and param.ndim >= 2 and name.endswith("weight"):
-                            self.logger.log({f"grad/{name}": float(param.grad.norm())}, self.step)
 
             if self.step % train.eval_every == 0:
                 metrics = self.evaluate()
@@ -3630,11 +4031,125 @@ def run_self_tests() -> int:
         assert math_equal("1,000", "1000")
         assert math_equal("0.5", "1/2")
         assert math_equal("42.", "42")
+        assert parse_number("Infinity") is None
+        assert parse_number("NaN") is None
+        assert parse_number("1e999999999") is None
+        assert parse_number("1/0") is None
+        assert parse_number("1/3") is not None
         assert extract_choice("reasoning\n</think>\nOption 1") == 1
+        assert extract_choice("1 + 0 = 1\n</think>\nThe answer is 1") is None
+        assert extract_choice("reasoning\n</think>\n0") == 0
+        assert extract_choice("reasoning\n</think>\nOption 0") == 0
         assert extract_bool("reasoning\n</think>\nNo") is False
         low, high = wilson_interval(9, 10)
         assert 0.0 <= low < high <= 1.0
-        assert mcnemar_test.__name__ == "mcnemar_test"
+
+    def test_mcnemar() -> None:
+        with tempfile.TemporaryDirectory(prefix="mcnemar-") as tmp:
+            pa, pb = Path(tmp) / "a.jsonl", Path(tmp) / "b.jsonl"
+
+            def write(paths: tuple[Path, Path], n01: int, n10: int) -> None:
+                with paths[0].open("w", encoding="utf-8") as fa, paths[1].open("w", encoding="utf-8") as fb:
+                    idx = 0
+                    for _ in range(n01):
+                        fa.write(json.dumps({"id": idx, "correct": True}) + "\n")
+                        fb.write(json.dumps({"id": idx, "correct": False}) + "\n")
+                        idx += 1
+                    for _ in range(n10):
+                        fa.write(json.dumps({"id": idx, "correct": False}) + "\n")
+                        fb.write(json.dumps({"id": idx, "correct": True}) + "\n")
+                        idx += 1
+
+            write((pa, pb), 5, 0)
+            small = mcnemar_test(pa, pb)
+            assert small["method"] == "exact_binomial"
+            assert abs(small["p_value"] - 0.0625) < 1e-12
+            write((pa, pb), 5, 5)
+            tie = mcnemar_test(pa, pb)
+            assert tie["statistic"] == 0.0 and tie["p_value"] == 1.0
+            write((pa, pb), 20, 10)
+            large = mcnemar_test(pa, pb)
+            assert large["method"] == "chi2_continuity_corrected"
+            assert abs(large["statistic"] - 2.7) < 1e-12
+
+    def test_recursion_stability() -> None:
+        cfg = _tiny_config("recursive").model_copy(
+            update={"max_y_steps": 16, "max_z_steps": 3}
+        )
+        model = build_model(cfg, pad_token_id=0).eval()
+        x = torch.randint(1, 128, (2, 8))
+        targets = torch.randint(1, 128, (2, 8))
+        with torch.no_grad():
+            out = model(x, targets=targets)
+        rms = out.diagnostics["y_rms"]
+        assert rms.numel() == 16 and torch.isfinite(rms).all()
+        assert float(rms.min()) > 0.1
+        assert float(rms.max()) < 5.0, f"recursive state RMS grew to {float(rms.max()):.2f}"
+
+    def test_pure_nll_diagnostics() -> None:
+        torch.manual_seed(0)
+        logits = torch.randn(2, 4, 11, requires_grad=True)
+        targets = torch.randint(0, 11, (2, 4))
+        loss0, d0 = deep_supervision_loss(
+            [logits], targets, None, -100, label_smoothing=0.0, z_loss=0.0
+        )
+        loss1, d1 = deep_supervision_loss(
+            [logits], targets, None, -100, label_smoothing=0.1, z_loss=0.05
+        )
+        assert torch.allclose(d0["final_cce"], d1["final_cce"], atol=1e-6)
+        assert not torch.allclose(loss0, loss1)
+
+    def test_doc_bucket_and_decontam() -> None:
+        a = {"role": "user", "content": "hello world", "x": 1}
+        b = {"x": 1, "content": "hello world", "role": "user"}
+        assert _doc_bucket("src", a) == _doc_bucket("src", b)
+        assert 0 <= _doc_bucket("src", a, 1000) < 1000
+        text = (
+            "one two three four five six seven eight nine ten eleven twelve "
+            "thirteen fourteen"
+        )
+        block = frozenset(_ngram_hashes(text, 13))
+        assert len(block) == 2
+        assert _is_contaminated(text.upper() + "!!", 13, block)
+        assert _is_contaminated([{"role": "user", "content": text}], 13, block)
+        assert not _is_contaminated(
+            "one two three four five six seven eight nine ten eleven twelve", 13, block
+        )
+        assert not _is_contaminated("completely unrelated words here", 13, block)
+
+    def test_eval_accounting() -> None:
+        tokenizer = CharTokenizer()
+        cfg = _smoke_config("pretrain", ".")
+        tiny = _tiny_config("recursive").model_copy(
+            update={"vocab_size": 256, "max_seq_len": 64}
+        )
+        cfg = cfg.model_copy(update={"model": tiny, "eval_limit": None})
+        model = build_model(tiny, pad_token_id=0).eval()
+        rows: list[ChatMessages] = [
+            [
+                {"role": "user", "content": "x" * 300},
+                {"role": "assistant", "content": "Yes"},
+            ],
+            [
+                {"role": "user", "content": "Hi?"},
+                {"role": "assistant", "content": "Yes"},
+            ],
+        ]
+
+        def factory(split: str = "train", revision: str | None = None,
+                    shard_id: int = 0, num_shards: int = 1, seed: int = 0) -> Iterator[ChatMessages]:
+            yield from rows
+
+        bench = Benchmark(
+            "tiny-bool", DatasetSpec("tiny-bool", factory, 1.0, "chat"),
+            "test", "bool", 2,
+        )
+        result = evaluate_benchmark(
+            model, tokenizer, cfg, bench, torch.device("cpu")
+        )
+        assert result["n_total"] == 2 and result["n"] == 2
+        assert result["prompt_too_long"] == 1
+        assert result["coverage"] == 0.5
 
     def test_repetition_penalty_rows() -> None:
         logits = torch.tensor([[0.0, 0.0, 5.0, 4.0, 0.0], [0.0, 0.0, 5.0, 4.0, 0.0]])
@@ -3651,11 +4166,16 @@ def run_self_tests() -> int:
     check("generation shapes", test_generation)
     check("chat loss mask includes EOS", test_chat_mask)
     check("answer parsing and statistics", test_parsing)
+    check("McNemar exact and continuity-corrected tests", test_mcnemar)
+    check("recursive state RMS stays bounded", test_recursion_stability)
+    check("NLL diagnostics ignore smoothing/z-loss", test_pure_nll_diagnostics)
+    check("content holdout and n-gram decontamination", test_doc_bucket_and_decontam)
+    check("evaluation coverage accounting", test_eval_accounting)
     check("repetition penalty is per-row", test_repetition_penalty_rows)
 
     if failures:
         raise AssertionError(f"Self-tests failed: {failures}")
-    LOGGER.info("All %d self-tests passed", 10)
+    LOGGER.info("All %d self-tests passed", 15)
     return 0
 
 
@@ -3716,6 +4236,35 @@ def run_smoke_tests() -> int:
             assert out.shape[0] == 1 and out.shape[1] >= 5
             LOGGER.info("Smoke %s passed: best_val=%.4f steps=%d", phase,
                         stats["best_val"], int(stats["steps"]))
+
+        # Resume the pretrain run for one more step to exercise --resume.
+        resume_base = _smoke_config("pretrain", tmp)
+        resume_cfg = resume_base.model_copy(
+            update={
+                "train": resume_base.train.model_copy(
+                    update={"steps": 3, "resume": True}
+                )
+            }
+        )
+        model = build_model(resume_cfg.model, tokenizer.pad_token_id)
+        train_loader, val_batches = build_dataloaders(
+            resume_cfg, tokenizer, rank=0, world_size=1, smoke=True
+        )
+        logger = Logger(
+            resume_cfg.wandb_project, resume_cfg.run_name, "disabled",
+            resume_cfg.to_dict(),
+        )
+        stats = run_training(
+            resume_cfg, tokenizer, model, train_loader, val_batches,
+            torch.device("cpu"), logger,
+        )
+        assert int(stats["steps"]) == 3, f"resume did not advance to step 3: {stats}"
+        payload = torch.load(
+            Path(tmp) / resume_cfg.run_name / "last.pt",
+            map_location="cpu", weights_only=True,
+        )
+        assert int(payload["step"]) == 3, "resumed checkpoint was not saved at step 3"
+        LOGGER.info("Smoke resume passed: steps=%d", int(stats["steps"]))
     LOGGER.info("All smoke tests passed")
     return 0
 

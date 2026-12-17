@@ -25,9 +25,17 @@ y = y + z
 y = Blocks(y)
 ```
 
-`y_0 = z_0 = 0`; no hidden state is carried across minibatches. The default
-`n_layer=8, max_y_steps=4, max_z_steps=3` therefore performs **128** block
-applications per token, not 16. It has roughly 30.9M parameters at
+`y_0 = z_0 = 0`; no hidden state is carried across minibatches. Input
+embeddings are normalized once (`input_norm`), and the recurrent state is
+re-normalized before every block application (`state_norm`). Without these
+RMSNorms the residual state grows roughly linearly with depth (RMS ~1 -> ~450
+over 128 applications), swamping the 0.02-std embedding and losing input
+conditioning. The two extra RMSNorm gains are included in `param_estimate`.
+Checkpoints created before this normalization was added are incompatible with
+the current recursive forward pass.
+
+The default `n_layer=8, max_y_steps=4, max_z_steps=3` therefore performs
+**128** block applications per token, not 16. It has roughly 30.9M parameters at
 `d_model=512, vocab_size=16384`. If "16" in the old name meant 16 block
 applications, use e.g. `n_layer=4, max_y_steps=2, max_z_steps=1` (4·2·2 = 16),
 or `simplelooped` with `n_layer=8, n_passes=2`. Do not silently relabel a
@@ -66,9 +74,12 @@ python thesis_recursive_16_pretrain_v2.py smoke-test
 
 `self-test` checks RoPE norm preservation, causal invariance, KV-cache
 equivalence, loss masking, left padding, gradient flow, generation, chat masks,
-and answer/statistics utilities. `smoke-test` trains and evaluates both
-pretraining and SFT on synthetic data, writes a resumable checkpoint, and
-reloads it with `weights_only=True`.
+recursive RMS stability, pure-NLL diagnostics, content-hash holdout /
+decontamination helpers, evaluation coverage accounting, and answer/statistics
+utilities. `smoke-test` trains and evaluates both pretraining and SFT on
+synthetic data, writes a resumable checkpoint, and reloads it with
+`weights_only=True`. Both tests are offline; smoke-test disables benchmark
+decontamination.
 
 ## Data and tokenizer
 
@@ -90,6 +101,21 @@ The old TinyCodes/TinyTextbooks links no longer resolve publicly. The
 pretraining mixture uses public `codeparrot-clean` and `finemath-3plus`
 instead. All source names are in `PRETRAIN_SPECS` and `SFT_SPECS`; edit those
 lists to change the mixture. Weights are validated to sum to 1.
+
+The train/validation holdout is a content-hash split: the same document stays
+on the same side across reordering, worker sharding, or stream restarts. (An
+index-based split silently changes when any of those change.)
+
+**Benchmark decontamination is on by default.** When building real data
+loaders, the script downloads the official evaluation splits listed in
+`data.decontaminate_benchmarks` (default: GSM8K test, COPA validation, BoolQ
+validation, RuleTaker test), builds a blocklist of 13-word n-gram hashes, and
+drops any training/validation document sharing an n-gram with those splits.
+Removal counts are logged periodically and when a source pass finishes. Set
+`data.decontaminate: false` (or lower/raise `decontaminate_ngram`) in your
+config when debugging, and report the settings plus removal counts in the
+thesis methodology. The offline smoke-test disables this network-dependent
+step automatically.
 
 ## Commands
 
@@ -138,6 +164,15 @@ python thesis_recursive_16_pretrain_v2.py eval \
   --eval-benchmarks gsm8k copa ruletaker boolq wikitext
 ```
 
+Evaluation reports `n` and `n_total` with `coverage`. Every row of an official
+split stays in the accuracy denominator: prompts that exceed `max_seq_len` or
+unparseable outputs count as wrong rather than being skipped. Teacher-forced
+answer NLL is reported only when prompt + gold answer + EOS fits (check
+`tokens` and per-row `loss`). WikiText-103 test is scored with strided,
+non-overlapping windows over the full concatenated split and reports both
+token-level loss/PPL and bits-per-byte (`bpb`); SmolTalk chat rows are rendered
+with the same chat template rather than assumed to be dict rows.
+
 Multi-GPU:
 
 ```bash
@@ -165,6 +200,9 @@ data:
   shuffle_buffer: 500
   val_batches: 20
   holdout_permille: 10
+  decontaminate: true
+  decontaminate_ngram: 13
+  decontaminate_benchmarks: [gsm8k, copa, boolq, ruletaker]
 model:
   arch: recursive
   vocab_size: 16384
@@ -198,10 +236,39 @@ preset.
 Eval and mining rebuild the architecture from the checkpoint when `--config`
 is omitted; `train --init-checkpoint` does the same for phase transitions.
 Structural mismatches raise instead of silently random-initializing missing
-blocks. `--resume` restores weights, optimizer, scheduler, scaler, and RNG. A
-streaming corpus has no cheap seek, so data order after resume is deterministic
-only for a short replay prefix; long runs restart the stream (the code says so
-in the log).
+blocks.
+
+## Resuming across Colab/Kaggle session limits
+
+`--resume` restores model weights, optimizer, scheduler, scaler, RNG state,
+step counter, and best validation loss from
+`<output_dir>/<run_name>/last.pt`. `last.pt` is written atomically whenever
+validation improves and every `checkpoint_every` optimizer steps, so choose an
+interval comfortably shorter than your session budget (e.g. 100-500 steps).
+Work done since the last checkpoint is lost if the runtime is killed; Python
+`KeyboardInterrupt` (a manual notebook stop) does not reach the loop's final
+save, so rely on periodic `last.pt` checkpoints.
+
+On resume, a short prefix is fast-forwarded to preserve data order. If the
+restored step is past the 2000-microbatch replay cap, the code cannot seek a
+streaming corpus; it restarts the source with a step-derived shuffle seed so
+you do not replay the first documents in every new session. Holdout is
+content-hashed, so this does not change validation membership. Exact streaming
+position is therefore not restored on long resumes; the log says when this
+happens. Use the same `run_name` and `output_dir` pointing at persistent storage
+(e.g. mounted Google Drive or a Kaggle output/dataset path), and pass
+`--resume` on each new session:
+
+```bash
+python thesis_recursive_16_pretrain_v2.py train \
+  --arch recursive --phase pretrain \
+  --tokenizer modern_reasoning_tokenizer.json \
+  --output-dir /content/drive/MyDrive/thesis_runs \
+  --run-name recursive-16-pretrain --resume
+```
+
+The periodic `last.pt` checkpoint is the resume anchor; `best.pt` and
+`step_*.pt` are for evaluation/archival.
 
 ## Jupyter
 
@@ -230,12 +297,20 @@ safely. In Colab, install the packages in a cell first; do not put `!pip` or
   `compute_matched_vanilla()` uses 128 vanilla layers (more parameters). The
   original "matched" claim was false.
 * **ACT.** Optional `use_act=True` implements per-token halting weights and a
-  ponder cost, but all outer steps still execute; it does not by itself save
-  inference FLOPs. The old code created a halting head, overwrote it, and never
-  used it.
-* **Perplexity.** Report final-step CE (`val_loss`) for PPL. The average-depth
-  CE (`val_deep_cce`) is a training objective, not a single distribution's
-  perplexity.
+  ponder cost equal to expected halting depth `sum_t (t+1) * w_t`, but all
+  outer steps still execute; it does not by itself save inference FLOPs. The
+  old code created a halting head, overwrote it, and never used it (and its
+  ponder term summed raw halt probabilities rather than depth).
+* **Perplexity.** Report final-step CE (`val_loss`) for PPL. Diagnostics and
+  validation always use unsmoothed NLL; label smoothing and z-loss affect only
+  the training objective. The average-depth CE (`val_deep_cce`) is a training
+  objective, not a single distribution's perplexity.
+* **Decontamination.** Training/SFT documents sharing a 13-word n-gram with
+  GSM8K test, COPA validation, BoolQ validation, or RuleTaker test are removed
+  by default before packing. This is a methodological requirement for final
+  benchmark numbers; verify the logged removal counts and report the n-gram
+  size and source list. If you change the evaluation benchmark suite, update
+  `data.decontaminate_benchmarks` accordingly.
 * **Rejection sampling.** Mining samples from the **GSM8K train split**, keeps
   trajectories whose boxed answer matches, then applies ordinary SFT. It is
   RFT/STaR/expert iteration, not RL. Using the test split here would leak every
@@ -244,7 +319,12 @@ safely. In Colab, install the packages in a cell first; do not put `!pip` or
   and RuleTaker use test; WikiText-103 uses test. SmolTalk is a held-out
   instruction-LM loss, not an accuracy benchmark. Do not report Magicoder
   test rows; they are in the pretraining mixture.
-* **Statistics.** Accuracies include Wilson 95% intervals and invalid-output
-  rates. `mcnemar_test` compares paired prediction JSONL files.
+* **Statistics.** Accuracies include Wilson 95% intervals, invalid-output
+  rates, and coverage totals. `mcnemar_test` compares paired prediction JSONL
+  files: it uses an exact two-sided binomial test for fewer than 25 discordant
+  pairs and a continuity-corrected chi-square (with the correction floored at
+  zero) otherwise. Numeric parsing rejects non-finite values and absurd
+  exponents. COPA extraction requires an explicit option label or an
+  option-only line, not any bare 0/1 inside reasoning.
 * **Secrets.** The original file contains a Hugging Face token and a W&B key.
   Revoke/rotate both; this file reads credentials only from the environment.
