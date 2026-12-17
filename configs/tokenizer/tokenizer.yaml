@@ -24,11 +24,16 @@ corpus: null              # e.g. [./my_texts] to train on local text only
 glob: "*"                 # file pattern when --corpus contains directories
 
 # Corpus size and sampling
-max_chars: 200000000
+max_chars: 100000000      # 100M chars is ample for a 16k vocabulary; 200M doubles RAM/time
 max_doc_chars: 20000
 chat_fraction: 0.10       # share of rendered SFT chat transcripts in the mixture
 min_frequency: 2
 reserved: 0               # extra reserved special tokens
+
+# Memory safety (the BPE trainer's RAM scales with DISTINCT words, and peaks
+# after the corpus has been read; see the script docstring)
+max_word_chars: 100       # drop unbroken non-space runs longer than this (base64, hashes)
+max_rss_gb: 0             # peak-RAM budget in GB; 0 = auto (60% of RAM), -1 = off
 
 # Tokenizer design
 split_digits: true        # split digits individually for arithmetic
@@ -43,7 +48,7 @@ seed: 1026
 
 # Optional Weights & Biases logging (standard logging still runs).
 # API key: WANDB_API_KEY env/secrets, or --wandb-token on the CLI.
-wandb: false              # true enables W&B (CLI: --wandb)
+wandb: true               # true enables W&B (CLI: --wandb)
 wandb_project: looped-lm-tokenizer
 wandb_run_name: tokenizer-16k-train     # e.g. tokenizer-16k (default: auto-generated)
 wandb_entity: null
