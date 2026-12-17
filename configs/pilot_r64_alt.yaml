@@ -1,0 +1,71 @@
+# Pilot: recursive, 64 applications, alternate allocation (T=8,z=1).
+run_name: pilot_r64_alt
+output_dir: runs
+tokenizer_path: modern_reasoning_tokenizer.json
+
+data:
+  seq_len: 512
+  batch_size: 4
+  grad_accum: 16
+  num_workers: 2
+  prefetch_factor: 2
+  shuffle_buffer: 500
+  val_batches: 20
+  holdout_permille: 10
+  decontaminate: true
+  decontaminate_ngram: 13
+  decontaminate_benchmarks: [gsm8k, copa, boolq, ruletaker]
+  drop_last: true
+  pin_memory: true
+
+model:
+  arch: recursive
+  vocab_size: 16384
+  d_model: 256
+  n_head: 4
+  n_kv_head: 2
+  n_layer: 4
+  max_seq_len: 512
+  multiple_of: 128
+  dropout: 0.0
+  attention_dropout: 0.0
+  tie_embeddings: true
+  attention_type: gqa
+  max_y_steps: 8
+  max_z_steps: 1
+  use_act: false
+  deep_supervision: uniform
+  truncate_recurrence: false
+  gradient_checkpointing: false
+
+train:
+  phase: pretrain
+  lr: 0.0004
+  min_lr_ratio: 0.1
+  warmup_ratio: 0.05
+  steps: 1600
+  log_every: 25
+  eval_every: 100
+  checkpoint_every: 200
+  keep_last_n: 3
+  seed: 1026
+  precision: fp16
+  compile: false
+  deterministic: false
+  tf32: true
+  grad_clip: 1.0
+  weight_decay: 0.1
+  beta1: 0.9
+  beta2: 0.95
+  adam_eps: 0.00000001
+  label_smoothing: 0.0
+  z_loss: 0.0
+  early_stop_patience: 0
+  resume: false
+  reset_optimizer: false
+
+wandb_project: looped-depth-lm
+wandb_mode: disabled
+eval_limit: null
+save_predictions: true
+eval_temperature: 0.0

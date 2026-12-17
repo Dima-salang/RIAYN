@@ -1,0 +1,67 @@
+# SFT: compute-matched vanilla d=512, 15 layers.
+# Initialize from main_vanilla_compute/best.pt.
+run_name: sft_vanilla_compute
+output_dir: runs
+tokenizer_path: modern_reasoning_tokenizer.json
+
+data:
+  seq_len: 512
+  batch_size: 4
+  grad_accum: 8
+  num_workers: 2
+  prefetch_factor: 2
+  shuffle_buffer: 500
+  val_batches: 50
+  holdout_permille: 10
+  decontaminate: true
+  decontaminate_ngram: 13
+  decontaminate_benchmarks: [gsm8k, copa, boolq, ruletaker]
+  drop_last: true
+  pin_memory: true
+
+model:
+  arch: vanilla
+  vocab_size: 16384
+  d_model: 512
+  n_head: 8
+  n_kv_head: 2
+  n_layer: 15
+  max_seq_len: 512
+  multiple_of: 128
+  dropout: 0.0
+  attention_dropout: 0.0
+  tie_embeddings: true
+  attention_type: gqa
+  gradient_checkpointing: false
+
+train:
+  phase: sft
+  lr: 0.00002
+  min_lr_ratio: 0.1
+  warmup_ratio: 0.05
+  steps: 2000
+  log_every: 20
+  eval_every: 200
+  checkpoint_every: 200
+  keep_last_n: 3
+  seed: 1026
+  precision: fp16
+  compile: false
+  deterministic: false
+  tf32: true
+  grad_clip: 1.0
+  weight_decay: 0.1
+  beta1: 0.9
+  beta2: 0.95
+  adam_eps: 0.00000001
+  label_smoothing: 0.0
+  z_loss: 0.0
+  early_stop_patience: 0
+  resume: false
+  reset_optimizer: false
+
+wandb_project: looped-depth-lm
+wandb_mode: disabled
+eval_limit: null
+save_predictions: true
+eval_temperature: 0.0
