@@ -26,7 +26,7 @@ keep_corpus: true         # keep the collected corpus so reruns skip re-download
 reuse_corpus: true        # reuse it when the corpus settings and thesis file are unchanged
 
 # ---- corpus size and sampling ----
-max_chars: 100000000      # exact char budget, split across sources by weight
+max_chars: 200000000      # exact char budget, split across sources by weight
 max_doc_chars: 20000
 chat_fraction: 0.10       # share of rendered SFT chat transcripts
 min_frequency: 2
