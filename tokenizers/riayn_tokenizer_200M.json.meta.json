@@ -1,0 +1,268 @@
+{
+  "vocab_size": 16384,
+  "eos_token": "<|endoftext|>",
+  "eos_id": 0,
+  "think_start": "<think>",
+  "think_end": "<｜end▁of▁thinking｜>",
+  "think_start_id": 16382,
+  "think_end_id": 16383,
+  "split_digits": true,
+  "nfc": false,
+  "reserved": 0,
+  "seed": 1026,
+  "max_word_chars": 64,
+  "max_compress_ratio": 0.7,
+  "max_token_length": 0,
+  "tokenizer_sha256": "be6a5d61a6e6c314f7902181ca801642e351853640cff29ba7e1770f0e619191",
+  "thesis_module_sha256": "cbe4fffc1a7995c68db6459b6f3b3e8ff4f2c7f00dc7dbc4982737d52ecb8bc1",
+  "corpus": {
+    "total_chars": 200017680,
+    "total_docs": 96106,
+    "requested_chars": 200000000,
+    "eval_docs": 1874,
+    "eval_chars": 4099035,
+    "cleaning": {
+      "docs_in": 96681,
+      "kept": 96667,
+      "empty": 0,
+      "high_entropy": 0,
+      "duplicate": 14,
+      "long_runs_removed": 7127,
+      "long_run_chars_removed": 752507
+    },
+    "parts": [
+      {
+        "name": "chat/boolq",
+        "file": "part-000.txt",
+        "chars": 1000280,
+        "docs": 1254,
+        "quota": 1000000,
+        "short": false,
+        "error": null,
+        "seconds": 7.1,
+        "eval_file": "eval-000.txt",
+        "eval_chars": 18198,
+        "eval_docs": 25
+      },
+      {
+        "name": "chat/copa",
+        "file": "part-001.txt",
+        "chars": 11248,
+        "docs": 34,
+        "quota": 2000000,
+        "short": true,
+        "error": null,
+        "seconds": 0.9,
+        "eval_file": "eval-001.txt",
+        "eval_chars": 0,
+        "eval_docs": 0
+      },
+      {
+        "name": "chat/openhermes",
+        "file": null,
+        "chars": 0,
+        "docs": 0,
+        "quota": 3988752,
+        "short": true,
+        "error": "skipped",
+        "seconds": 0.0,
+        "eval_file": null,
+        "eval_chars": 0,
+        "eval_docs": 0
+      },
+      {
+        "name": "chat/orca-math-sft",
+        "file": "part-003.txt",
+        "chars": 6989539,
+        "docs": 6973,
+        "quota": 6988752,
+        "short": false,
+        "error": null,
+        "seconds": 11.8,
+        "eval_file": "eval-003.txt",
+        "eval_chars": 75585,
+        "eval_docs": 81
+      },
+      {
+        "name": "chat/ruletaker",
+        "file": "part-004.txt",
+        "chars": 0,
+        "docs": 0,
+        "quota": 3000000,
+        "short": true,
+        "error": null,
+        "seconds": 124.3,
+        "eval_file": "eval-004.txt",
+        "eval_chars": 0,
+        "eval_docs": 0
+      },
+      {
+        "name": "chat/magicoder-sft",
+        "file": "part-005.txt",
+        "chars": 7004423,
+        "docs": 3125,
+        "quota": 7000000,
+        "short": false,
+        "error": null,
+        "seconds": 11.1,
+        "eval_file": "eval-005.txt",
+        "eval_chars": 100914,
+        "eval_docs": 43
+      },
+      {
+        "name": "chat/gsm8k",
+        "file": "part-006.txt",
+        "chars": 3814096,
+        "docs": 7217,
+        "quota": 5000000,
+        "short": true,
+        "error": null,
+        "seconds": 5.1,
+        "eval_file": "eval-006.txt",
+        "eval_chars": 75988,
+        "eval_docs": 147
+      },
+      {
+        "name": "pretrain/codeparrot-clean",
+        "file": "part-007.txt",
+        "chars": 10188098,
+        "docs": 1427,
+        "quota": 10185904,
+        "short": false,
+        "error": null,
+        "seconds": 9.5,
+        "eval_file": "eval-007.txt",
+        "eval_chars": 226385,
+        "eval_docs": 29
+      },
+      {
+        "name": "pretrain/tiny-stories",
+        "file": "part-008.txt",
+        "chars": 9000230,
+        "docs": 10498,
+        "quota": 9000000,
+        "short": false,
+        "error": null,
+        "seconds": 15.8,
+        "eval_file": "eval-008.txt",
+        "eval_chars": 185961,
+        "eval_docs": 214
+      },
+      {
+        "name": "pretrain/finemath-3plus",
+        "file": "part-009.txt",
+        "chars": 9004137,
+        "docs": 2055,
+        "quota": 9000000,
+        "short": false,
+        "error": null,
+        "seconds": 14.7,
+        "eval_file": "eval-009.txt",
+        "eval_chars": 230798,
+        "eval_docs": 41
+      },
+      {
+        "name": "pretrain/orca-math",
+        "file": "part-010.txt",
+        "chars": 27000779,
+        "docs": 27615,
+        "quota": 27000000,
+        "short": false,
+        "error": null,
+        "seconds": 33.3,
+        "eval_file": "eval-010.txt",
+        "eval_chars": 552754,
+        "eval_docs": 563
+      },
+      {
+        "name": "pretrain/magicoder",
+        "file": "part-011.txt",
+        "chars": 27000126,
+        "docs": 12215,
+        "quota": 27000000,
+        "short": false,
+        "error": null,
+        "seconds": 27.3,
+        "eval_file": "eval-011.txt",
+        "eval_chars": 560242,
+        "eval_docs": 249
+      },
+      {
+        "name": "pretrain/fineweb-edu",
+        "file": "part-012.txt",
+        "chars": 27000731,
+        "docs": 6576,
+        "quota": 27000000,
+        "short": false,
+        "error": null,
+        "seconds": 38.6,
+        "eval_file": "eval-012.txt",
+        "eval_chars": 495765,
+        "eval_docs": 134
+      },
+      {
+        "name": "pretrain/open-web-math",
+        "file": "part-013.txt",
+        "chars": 27002296,
+        "docs": 5081,
+        "quota": 27000000,
+        "short": false,
+        "error": null,
+        "seconds": 32.2,
+        "eval_file": "eval-013.txt",
+        "eval_chars": 625364,
+        "eval_docs": 103
+      },
+      {
+        "name": "pretrain/smollm-cosmopedia",
+        "file": "part-014.txt",
+        "chars": 45001697,
+        "docs": 12036,
+        "quota": 45000000,
+        "short": false,
+        "error": null,
+        "seconds": 53.8,
+        "eval_file": "eval-014.txt",
+        "eval_chars": 951081,
+        "eval_docs": 245
+      }
+    ],
+    "skipped": [
+      "chat/openhermes"
+    ]
+  },
+  "trained_chars": 200017680,
+  "verify_failures": [],
+  "memory": {
+    "total_ram_gb": 12.671405792236328,
+    "rss_limit_gb": 8.869984054565428,
+    "final_train_peak_rss_gb": 0.3737525939941406,
+    "plan": {
+      "calibrated": true,
+      "trimmed": false,
+      "points": [
+        [
+          4027843,
+          0.048488616943359375
+        ],
+        [
+          12018307,
+          0.07953262329101562
+        ]
+      ],
+      "a": 6.22638823896573e-06,
+      "b": 0.58,
+      "b_fit": 0.5,
+      "allowed_gb": 7.688273885975713,
+      "projected_full_gb": 0.40630845589735465,
+      "n_allowed": 31823353765
+    },
+    "attempts": [
+      {
+        "budget": 200017680,
+        "ok": true
+      }
+    ]
+  },
+  "tokenizers_version": "0.23.3"
+}
