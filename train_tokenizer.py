@@ -91,6 +91,7 @@ Vocabulary.
 from __future__ import annotations
 
 import argparse
+import bisect
 import gc
 import hashlib
 import importlib.util
@@ -106,6 +107,7 @@ import sys
 import threading
 import time
 import zlib
+from array import array
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Iterator, Sequence
@@ -126,7 +128,7 @@ EOS_TOKEN = "<|endoftext|>"
 DEFAULT_THINK_START = "<think>"
 DEFAULT_THINK_END = "<｜end▁of▁thinking｜>"
 
-FORMAT_VERSION = 2            # bump when corpus layout or cleaning semantics change
+FORMAT_VERSION = 3            # bump when corpus layout or cleaning semantics change
 DOC_SEP = b"\x00"             # document delimiter in corpus files (stripped from text)
 AUTO_RSS_FRACTION = 0.70      # of total/cgroup RAM, for ONE worker process
 MIN_AVAILABLE_GB = 0.75       # kill a worker if the machine has less than this free
@@ -357,7 +359,7 @@ def load_manifest(corpus_dir: Path) -> dict[str, Any] | None:
     if m.get("format") != FORMAT_VERSION:
         return None
     for part in m.get("parts", []):
-        if not (corpus_dir / part["file"]).exists():
+        if part.get("file") and not (corpus_dir / part["file"]).exists():
             return None
     return m
 
@@ -370,6 +372,7 @@ def compute_corpus_key(args: argparse.Namespace) -> str:
         "dedup": not args.no_dedup, "chat_fraction": args.chat_fraction,
         "eval_every": args.eval_every, "eval_cap_chars": args.eval_cap_chars,
         "decontaminate": not args.no_decontaminate, "seed": args.seed,
+        "skip_sources": sorted(args.skip_sources or []),
     }
     if args.corpus:
         files: list[Path] = []
@@ -418,8 +421,22 @@ def thesis_sources(thesis: Any, args: Any) -> list[Source]:
     blocklist = None
     data_cfg = thesis.DataConfig()
     if not args.no_decontaminate and hasattr(thesis, "build_benchmark_ngram_blocklist"):
-        blocklist = thesis.build_benchmark_ngram_blocklist(
-            data_cfg.decontaminate_benchmarks, data_cfg.decontaminate_ngram)
+        LOGGER.info("building decontamination blocklist (rss %.2f GB)", current_rss_gb())
+        blocklist = CompactBlocklist(thesis.build_benchmark_ngram_blocklist(
+            data_cfg.decontaminate_benchmarks, data_cfg.decontaminate_ngram))
+        release_memory()  # the thesis' frozenset of Python ints is garbage now
+        LOGGER.info("blocklist: %d n-gram hashes held in %.0f MB | rss %.2f GB",
+                    len(blocklist), len(blocklist) * 8 / 1e6, current_rss_gb())
+        # Only the first max_doc_chars of each document are ever kept, so only scan that prefix:
+        # this bounds CPU and the transient word list the thesis scan builds for giant documents.
+        original, limit = thesis._is_contaminated, args.max_doc_chars
+
+        def bounded(item: Any, n: int, block: Any) -> bool:
+            if isinstance(item, str) and len(item) > limit:
+                item = item[:limit]
+            return original(item, n, block)
+
+        thesis._is_contaminated = bounded
     permille = data_cfg.holdout_permille
     params = inspect.signature(thesis._filtered_source).parameters
 
@@ -463,6 +480,21 @@ def directory_sources(paths: Sequence[str], glob: str) -> list[Source]:
                 yield text
 
     return [Source("local-files", 1.0, make)]
+
+
+class CompactBlocklist:
+    """Membership test over 64-bit n-gram hashes stored as a sorted uint64 array
+    (8 bytes/entry) instead of a frozenset of Python ints (~75 bytes/entry)."""
+
+    def __init__(self, hashes: Any) -> None:
+        self._a = array("Q", sorted(hashes))
+
+    def __len__(self) -> int:
+        return len(self._a)
+
+    def __contains__(self, x: int) -> bool:
+        i = bisect.bisect_left(self._a, x)
+        return i < len(self._a) and self._a[i] == x
 
 
 class DocCleaner:
@@ -528,91 +560,123 @@ def _write_json_atomic(path: Path, obj: Any) -> None:
 
 
 def run_collect(job: dict[str, Any]) -> None:
-    """Collect worker: one source at a time -> ``corpus_dir/part-*.txt`` + eval.txt + manifest.
+    """Collect worker: one source at a time -> ``corpus_dir/part-*.txt`` (+ eval-*.txt, manifest).
 
     Quotas are exact character budgets proportional to source weight.  Sources run in
-    ascending-weight order, so the big streaming sources come last and absorb the
-    shortfall of any source that fails or runs dry.  Every ``eval_every``-th cleaned
-    document of each source is held out for the report instead of training.
+    ascending-weight order, so the big streaming sources come last and absorb the shortfall
+    of any source that fails, runs dry or is skipped.  Every ``eval_every``-th cleaned document
+    of each source is held out for the report.  With ``resume`` the sources already completed
+    by an earlier (killed) attempt are reused, and the orchestrator adds the source that was
+    being read when the watchdog fired to ``skip_sources``.
     """
     a = SimpleNamespace(**job["args"])
     corpus_dir = Path(job["corpus_dir"])
     corpus_dir.mkdir(parents=True, exist_ok=True)
     progress_path = Path(job["progress_path"])
+    resume, skip = bool(job.get("resume")), set(a.skip_sources or [])
+    LOGGER.info("collect worker started | rss %.2f GB", current_rss_gb())
     thesis = load_thesis_module(a.thesis_module) if a.thesis_module else None
+    LOGGER.info("thesis module imported | rss %.2f GB", current_rss_gb())
     think_start = getattr(thesis, "THINK_START", DEFAULT_THINK_START)
     think_end = getattr(thesis, "THINK_END", DEFAULT_THINK_END)
     sources = directory_sources(a.corpus, a.glob) if a.corpus else thesis_sources(thesis, a)
+    unknown = skip - {s.name for s in sources}
+    if unknown:
+        LOGGER.warning("--skip-sources names no known source: %s", sorted(unknown))
     sources = sorted((s for s in sources if s.weight > 0), key=lambda s: s.weight)
     if not sources:
         raise RuntimeError("no corpus source has positive weight")
     total_w = sum(s.weight for s in sources)
     cleaner = DocCleaner((think_start, think_end), a.max_doc_chars, a.max_word_chars,
-                         a.max_compress_ratio, not a.no_dedup)
+                         a.max_compress_ratio, not a.no_dedup)  # (dedup state is not shared with reused parts)
     parts: list[dict[str, Any]] = []
-    carry, eval_chars, eval_docs, total_chars, last_prog = 0, 0, 0, 0, 0.0
-    with open(corpus_dir / "eval.txt", "wb") as eval_fh:
-        for idx, src in enumerate(sources):
-            quota = int(a.max_chars * src.weight / total_w) + carry
-            eval_quota = int(a.eval_cap_chars * src.weight / total_w)
-            got = docs = seen = src_eval = 0
-            error, t0 = None, time.time()
-            part_file = f"part-{idx:03d}.txt"
-            LOGGER.info("source %d/%d %-28s quota %.1fM chars", idx + 1, len(sources), src.name, quota / 1e6)
-            it = src.make()
-            with open(corpus_dir / part_file, "wb") as fh:
-                try:
-                    for text in it:
-                        cleaned = cleaner(str(text))
-                        if cleaned is None:
-                            continue
-                        raw, n = cleaned
-                        seen += 1
-                        if a.eval_every and seen % a.eval_every == 0 and src_eval < eval_quota:
-                            eval_fh.write(raw + DOC_SEP)
-                            src_eval += n
-                            eval_docs += 1
-                            continue
-                        fh.write(raw + DOC_SEP)
-                        got += n
-                        docs += 1
-                        if time.time() - last_prog > 10:
-                            _write_json_atomic(progress_path, {
-                                "train_chars": total_chars + got, "source": src.name,
-                                "source_idx": idx, "n_sources": len(sources)})
-                            last_prog = time.time()
-                        if got >= quota:
-                            break
-                except Exception as exc:  # a dead source must not waste a long run
-                    error = f"{type(exc).__name__}: {exc}"
-                    LOGGER.error("source %s failed after %.1fM chars: %s", src.name, got / 1e6, error)
-                finally:
-                    close = getattr(it, "close", None)
-                    if close is not None:
-                        close()
-                    del it
-            eval_chars += src_eval
-            total_chars += got
-            carry = max(quota - got, 0)
-            if carry:
-                LOGGER.warning("source %s short by %.1fM chars (%s); handing shortfall to the next source",
-                               src.name, carry / 1e6, error or "exhausted")
-            parts.append({"name": src.name, "file": part_file, "chars": got, "docs": docs,
-                          "quota": quota, "short": carry > 0, "error": error,
-                          "seconds": round(time.time() - t0, 1)})
-            release_memory()
+    carry, last_prog = 0, 0.0
+
+    def progress(idx: int, name: str, got: int) -> None:
+        _write_json_atomic(progress_path, {
+            "train_chars": sum(p["chars"] for p in parts) + got, "source": name,
+            "source_idx": idx, "n_sources": len(sources), "rss_gb": current_rss_gb()})
+
+    for idx, src in enumerate(sources):
+        quota = int(a.max_chars * src.weight / total_w) + carry
+        eval_quota = int(a.eval_cap_chars * src.weight / total_w)
+        part_file, eval_file = f"part-{idx:03d}.txt", f"eval-{idx:03d}.txt"
+        meta_path = corpus_dir / f"part-{idx:03d}.json"
+        if src.name in skip:
+            LOGGER.warning("source %s is skipped; its %.1fM chars go to the next source", src.name, quota / 1e6)
+            parts.append({"name": src.name, "file": None, "chars": 0, "docs": 0, "quota": quota, "short": True,
+                          "error": "skipped", "seconds": 0.0, "eval_file": None, "eval_chars": 0, "eval_docs": 0})
+            carry = quota
+            continue
+        prior = _read_json(meta_path) if resume else {}
+        if (prior.get("name") == src.name and prior.get("quota") == quota and prior.get("file")
+                and (corpus_dir / prior["file"]).exists()):
+            LOGGER.info("source %s already collected (%.1fM chars); reusing", src.name, prior["chars"] / 1e6)
+            parts.append(prior)
+            carry = max(quota - prior["chars"], 0)
+            continue
+        got = docs = seen = src_eval = eval_docs = 0
+        error, t0 = None, time.time()
+        LOGGER.info("source %d/%d %-28s quota %.1fM chars | rss %.2f GB", idx + 1, len(sources),
+                    src.name, quota / 1e6, current_rss_gb())
+        progress(idx, src.name, 0)  # lets the orchestrator name the culprit if this source gets us killed
+        it = src.make()
+        with open(corpus_dir / part_file, "wb") as fh, open(corpus_dir / eval_file, "wb") as eval_fh:
+            try:
+                for text in it:
+                    cleaned = cleaner(str(text))
+                    if cleaned is None:
+                        continue
+                    raw, n = cleaned
+                    seen += 1
+                    if a.eval_every and seen % a.eval_every == 0 and src_eval < eval_quota:
+                        eval_fh.write(raw + DOC_SEP)
+                        src_eval += n
+                        eval_docs += 1
+                        continue
+                    fh.write(raw + DOC_SEP)
+                    got += n
+                    docs += 1
+                    if time.time() - last_prog > 10:
+                        progress(idx, src.name, got)
+                        LOGGER.info("  %s: %.1fM/%.1fM chars | rss %.2f GB", src.name, got / 1e6, quota / 1e6,
+                                    current_rss_gb())
+                        last_prog = time.time()
+                    if got >= quota:
+                        break
+            except Exception as exc:  # a dead source must not waste a long run
+                error = f"{type(exc).__name__}: {exc}"
+                LOGGER.error("source %s failed after %.1fM chars: %s", src.name, got / 1e6, error)
+            finally:
+                close = getattr(it, "close", None)
+                if close is not None:
+                    close()
+                del it
+        carry = max(quota - got, 0)
+        if carry:
+            LOGGER.warning("source %s short by %.1fM chars (%s); handing shortfall to the next source",
+                           src.name, carry / 1e6, error or "exhausted")
+        part = {"name": src.name, "file": part_file, "chars": got, "docs": docs, "quota": quota,
+                "short": carry > 0, "error": error, "seconds": round(time.time() - t0, 1),
+                "eval_file": eval_file, "eval_chars": src_eval, "eval_docs": eval_docs}
+        parts.append(part)
+        _write_json_atomic(meta_path, part)
+        release_memory()
+        LOGGER.info("source %s done | rss %.2f GB", src.name, current_rss_gb())
     if carry:
         LOGGER.warning("final shortfall of %.1fM chars could not be redistributed", carry / 1e6)
+    total_chars = sum(p["chars"] for p in parts)
     manifest = {
         "format": FORMAT_VERSION, "key": job["key"], "think_start": think_start, "think_end": think_end,
         "parts": parts, "total_chars": total_chars, "total_docs": sum(p["docs"] for p in parts),
-        "eval_file": "eval.txt", "eval_chars": eval_chars, "eval_docs": eval_docs,
-        "requested_chars": a.max_chars, "cleaning": cleaner.counts,
+        "eval_files": [p["eval_file"] for p in parts if p.get("eval_file")],
+        "eval_chars": sum(p["eval_chars"] for p in parts), "eval_docs": sum(p["eval_docs"] for p in parts),
+        "skipped": sorted(skip), "requested_chars": a.max_chars, "cleaning": cleaner.counts,
     }
     _write_json_atomic(corpus_dir / "manifest.json", manifest)
     _write_json_atomic(Path(job["result_path"]), {"total_chars": total_chars, "peak_rss_gb": peak_rss_gb()})
     LOGGER.info("collected %.1fM chars in %d docs (+%.1fM eval chars) | cleaning %s | peak rss %.2f GB",
-                total_chars / 1e6, manifest["total_docs"], eval_chars / 1e6, cleaner.counts, peak_rss_gb())
+                total_chars / 1e6, manifest["total_docs"], manifest["eval_chars"] / 1e6, cleaner.counts, peak_rss_gb())
 
 
 # ---------------------------------------------------------------------------
@@ -900,6 +964,7 @@ TOKENIZER_CONFIG_FIELDS: dict[str, tuple[str, str]] = {
     "thesis_module": ("thesis_module", "str_or_none"),
     "corpus": ("corpus", "str_list_or_none"),
     "glob": ("glob", "str"),
+    "skip_sources": ("skip_sources", "str_list_or_none"),
     "work_dir": ("work_dir", "str"),
     "keep_corpus": ("no_keep_corpus", "not_bool"),
     "reuse_corpus": ("no_reuse_corpus", "not_bool"),
@@ -1026,7 +1091,7 @@ def load_tokenizer_config(path: str | Path) -> dict[str, Any]:
 def _collect_args(args: argparse.Namespace) -> dict[str, Any]:
     keys = ("thesis_module", "corpus", "glob", "max_chars", "max_doc_chars", "max_word_chars",
             "max_compress_ratio", "no_dedup", "no_decontaminate", "chat_fraction", "eval_every",
-            "eval_cap_chars", "seed")
+            "eval_cap_chars", "seed", "skip_sources")
     return {k: getattr(args, k) for k in keys}
 
 
@@ -1094,9 +1159,27 @@ def cmd_train(args: argparse.Namespace) -> int:
             LOGGER.info("reusing collected corpus in %s (%.1fM chars)", corpus_dir, manifest["total_chars"] / 1e6)
         else:
             shutil.rmtree(corpus_dir, ignore_errors=True)
-            run_worker("_collect", {"args": _collect_args(args), "corpus_dir": str(corpus_dir),
-                                    "progress_path": str(progress_path), "key": key},
-                       work_dir, rss_limit_gb=rss_limit, env={"TOKENIZERS_PARALLELISM": "false"}, on_tick=tick)
+            skipped = list(args.skip_sources or [])
+            for attempt in range(args.max_retries + 1):
+                progress_path.unlink(missing_ok=True)
+                job_args = dict(_collect_args(args), skip_sources=skipped)
+                try:
+                    run_worker("_collect", {"args": job_args, "corpus_dir": str(corpus_dir),
+                                            "progress_path": str(progress_path), "key": key,
+                                            "resume": attempt > 0},
+                               work_dir, rss_limit_gb=rss_limit, env={"TOKENIZERS_PARALLELISM": "false"},
+                               on_tick=tick)
+                    break
+                except MemoryLimitExceeded as exc:
+                    culprit = _read_json(progress_path).get("source")
+                    if not culprit or culprit in skipped or attempt == args.max_retries:
+                        raise SystemExit(
+                            f"{exc}\nThe collect worker ran out of memory"
+                            + (f" while reading {culprit!r}" if culprit else " before reading any source "
+                               "(thesis imports / decontamination blocklist; try --no-decontaminate)")
+                            + ". Add the source to --skip-sources, raise --max-rss-gb, or use a larger runtime.")
+                    LOGGER.warning("%s while reading %s; skipping that source and resuming", exc, culprit)
+                    skipped.append(culprit)
             manifest = load_manifest(corpus_dir)
             if manifest is None:
                 raise SystemExit("collect worker did not produce a valid manifest")
@@ -1104,8 +1187,7 @@ def cmd_train(args: argparse.Namespace) -> int:
         if total_chars < 1_000:
             raise SystemExit("collected corpus is empty; check the source errors above")
         think_start, think_end = manifest["think_start"], manifest["think_end"]
-        eval_path = corpus_dir / manifest["eval_file"]
-        eval_docs = list(iter_docs_file(eval_path)) if eval_path.exists() else []
+        eval_docs = [d for f in manifest["eval_files"] for d in iter_docs_file(corpus_dir / f)]
 
         def fit_job(budget: int | None, out: Path) -> dict[str, Any]:
             return {"args": _fit_args(args), "corpus_dir": str(corpus_dir), "budget_chars": budget,
@@ -1185,7 +1267,7 @@ def cmd_train(args: argparse.Namespace) -> int:
             "tokenizer_sha256": sha256_file(out),
             "thesis_module_sha256": sha256_file(Path(args.thesis_module)) if args.thesis_module else None,
             "corpus": {k: manifest[k] for k in ("total_chars", "total_docs", "requested_chars",
-                                                "eval_docs", "eval_chars", "cleaning", "parts")},
+                                                "eval_docs", "eval_chars", "cleaning", "parts", "skipped")},
             "trained_chars": result["chars"], "verify_failures": failures,
             "memory": {"total_ram_gb": total_ram, "rss_limit_gb": rss_limit,
                        "final_train_peak_rss_gb": final_peak, "plan": plan, "attempts": attempts},
@@ -1272,6 +1354,9 @@ def build_parser(train_defaults: dict[str, Any] | None = None) -> argparse.Argum
                    help="path to the thesis .py (real mixture + exact special-token strings)")
     t.add_argument("--corpus", nargs="+", default=None, help="local files/dirs instead of the mixture")
     t.add_argument("--glob", default="*", help="file pattern inside --corpus directories")
+    t.add_argument("--skip-sources", nargs="*", default=None,
+                   help="source names to exclude, e.g. chat/openhermes (a source that exhausts RAM is "
+                        "skipped automatically and its quota redistributed)")
     t.add_argument("--work-dir", default="tokenizer_work",
                    help="disk directory for the collected corpus and worker files (NOT /dev/shm)")
     t.add_argument("--no-keep-corpus", action="store_true", help="delete the work dir when done")
