@@ -493,6 +493,8 @@ class ExperimentConfig(BaseModel):
 
     wandb_project: str = "looped-depth-lm"
     wandb_mode: Literal["online", "offline", "disabled"] = "disabled"
+    wandb_run_id: str | None = None
+    wandb_resume: bool | Literal["allow", "must", "never", "auto"] = False
     eval_limit: int | None = Field(default=None, gt=0)
     save_predictions: bool = True
     eval_temperature: float = Field(default=0.0, ge=0.0)
@@ -3395,7 +3397,9 @@ def _reduce_max_flag(flag: bool, device: torch.device, world_size: int) -> bool:
 class Logger:
     """Thin W&B wrapper; a no-op when wandb is disabled or absent."""
 
-    def __init__(self, project: str, run_name: str, mode: str, config: dict, job_type: str = "train"):
+    def __init__(self, project: str, run_name: str, mode: str, config: dict,
+                 job_type: str = "train", run_id: str | None = None,
+                 resume: bool | str | None = None):
         self.run = None
         self._wandb = None
         if mode == "disabled":
@@ -3409,7 +3413,14 @@ class Logger:
             LOGGER.warning("WANDB_DISABLED is set; logging disabled")
             return
         self._wandb = wandb
-        self.run = wandb.init(project=project, name=run_name, mode=mode, config=config, job_type=job_type)
+        init_kwargs: dict[str, Any] = dict(
+            project=project, name=run_name, mode=mode, config=config, job_type=job_type,
+        )
+        if run_id:
+            init_kwargs["id"] = run_id
+        if resume:
+            init_kwargs["resume"] = "allow" if resume is True else resume
+        self.run = wandb.init(**init_kwargs)
 
     def log(self, metrics: dict[str, Any], step: int) -> None:
         if self.run is not None:
@@ -4251,6 +4262,29 @@ def run_self_tests() -> int:
         assert TrainConfig.for_phase("sft").reset_optimizer is False
         assert TrainConfig.for_phase("sft").lr < TrainConfig.for_phase("pretrain").lr
 
+    def test_wandb_resume_config() -> None:
+        parser = build_arg_parser()
+        cfg = load_experiment(parser.parse_args([
+            "train", "--wandb-mode", "online", "--wandb-run-id", "run-42",
+            "--wandb-resume",
+        ]))
+        assert cfg.wandb_run_id == "run-42"
+        assert cfg.wandb_resume == "allow"
+        cfg = load_experiment(parser.parse_args([
+            "train", "--wandb-run-id", "run-42", "--wandb-resume", "must",
+        ]))
+        assert cfg.wandb_resume == "must"
+        cfg = load_experiment(parser.parse_args(["train"]))
+        assert cfg.wandb_run_id is None and cfg.wandb_resume is False
+        with tempfile.TemporaryDirectory(prefix="wandb-cfg-") as tmp:
+            path = Path(tmp) / "cfg.json"
+            path.write_text(json.dumps({
+                "wandb_mode": "online", "wandb_run_id": "run-7",
+                "wandb_resume": True,
+            }), encoding="utf-8")
+            cfg = load_experiment(parser.parse_args(["train", "--config", str(path)]))
+            assert cfg.wandb_run_id == "run-7" and cfg.wandb_resume is True
+
     def test_hf_upload() -> None:
         parser = build_arg_parser()
         cfg = load_experiment(parser.parse_args(
@@ -4390,11 +4424,12 @@ def run_self_tests() -> int:
     check("evaluation coverage accounting", test_eval_accounting)
     check("repetition penalty is per-row", test_repetition_penalty_rows)
     check("phase presets preserve SFT resume state", test_phase_presets)
+    check("W&B run id and resume config", test_wandb_resume_config)
     check("optional HF checkpoint upload config and helper", test_hf_upload)
 
     if failures:
         raise AssertionError(f"Self-tests failed: {failures}")
-    LOGGER.info("All %d self-tests passed", 17)
+    LOGGER.info("All %d self-tests passed", 18)
     return 0
 
 
@@ -4548,6 +4583,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-wandb", action="store_true")
     p.add_argument("--wandb-mode", choices=["online", "offline", "disabled"], default=None)
     p.add_argument("--wandb-project", type=str, default=None)
+    p.add_argument("--wandb-run-id", type=str, default=None,
+                   help="W&B run ID to reuse (with --wandb-resume) or to fix deterministically")
+    p.add_argument(
+        "--wandb-resume", nargs="?", const="allow", default=None,
+        choices=["allow", "must", "never", "auto"],
+        help="resume the W&B run named by --wandb-run-id: allow (default when no value is "
+             "given) resumes if present else creates it, must requires an existing run, "
+             "never/auto defer to W&B; omit to always start a new run",
+    )
     p.add_argument("--eval-benchmarks", nargs="+", default=None)
     p.add_argument("--eval-limit", type=int, default=None)
     p.add_argument("--mine-limit", type=int, default=None)
@@ -4644,6 +4688,10 @@ def load_experiment(args: argparse.Namespace) -> ExperimentConfig:
         cfg.wandb_mode = args.wandb_mode
     if args.wandb_project:
         cfg.wandb_project = args.wandb_project
+    if args.wandb_run_id:
+        cfg.wandb_run_id = args.wandb_run_id
+    if args.wandb_resume is not None:
+        cfg.wandb_resume = args.wandb_resume
     if args.eval_limit is not None:
         cfg.eval_limit = args.eval_limit
     if args.mine_limit is not None:
@@ -4954,6 +5002,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 cfg.wandb_project, cfg.run_name,
                 cfg.wandb_mode if rank == 0 else "disabled",
                 cfg.to_dict(), job_type=cfg.train.phase,
+                run_id=cfg.wandb_run_id, resume=cfg.wandb_resume,
             )
             try:
                 stats = run_training(
