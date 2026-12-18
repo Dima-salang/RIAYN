@@ -1744,11 +1744,30 @@ class DatasetSpec:
 
 
 def _shard(stream: Iterable[Any], shard_id: int, num_shards: int) -> Iterable[Any]:
-    """Shard an IterableDataset via the HF API, or round-robin otherwise."""
+    """Shard a stream across workers/ranks.
+
+    ``IterableDataset.shard`` partitions *source shards* (usually dataset files),
+    not rows, and requires ``dataset.num_shards >= num_shards``.  With fewer
+    source shards it returns the whole stream for some shard indices and raises
+    ``IndexError`` from ``_merge_gen_kwargs([])`` for the rest.  Use it only when
+    there are enough source shards; otherwise fall back to deterministic
+    element-level round-robin so every worker still gets a disjoint, balanced
+    share (e.g. datasets stored as one parquet file).
+    """
     if num_shards <= 1:
         return stream
     if hasattr(stream, "shard"):
-        return stream.shard(num_shards=num_shards, index=shard_id)
+        source_shards = getattr(stream, "num_shards", None)
+        if isinstance(source_shards, int) and source_shards >= num_shards:
+            try:
+                return stream.shard(num_shards=num_shards, index=shard_id)
+            except (IndexError, ValueError) as exc:
+                LOGGER.debug("IterableDataset.shard failed (%s); using example-level round-robin", exc)
+        else:
+            LOGGER.debug(
+                "Sharding at the example level: %s has %s source shard(s) < %d requested",
+                type(stream).__name__, source_shards, num_shards,
+            )
     return (x for i, x in enumerate(stream) if i % num_shards == shard_id)
 
 
@@ -4262,6 +4281,33 @@ def run_self_tests() -> int:
         assert TrainConfig.for_phase("sft").reset_optimizer is False
         assert TrainConfig.for_phase("sft").lr < TrainConfig.for_phase("pretrain").lr
 
+    def test_shard_fallback() -> None:
+        class OneSourceHFDataset:
+            num_shards = 1
+
+            def shard(self, num_shards: int, index: int) -> Any:
+                raise IndexError("list index out of range")
+
+            def __iter__(self) -> Iterator[int]:
+                return iter(range(10))
+
+        shards = [list(_shard(OneSourceHFDataset(), i, 3)) for i in range(3)]
+        assert shards == [[0, 3, 6, 9], [1, 4, 7], [2, 5, 8]], shards
+
+        class MultiSourceHFDataset:
+            num_shards = 4
+
+            def __init__(self) -> None:
+                self.called: tuple[int, int] | None = None
+
+            def shard(self, num_shards: int, index: int) -> Iterator[str]:
+                self.called = (num_shards, index)
+                return iter([f"src-{index}"])
+
+        ds = MultiSourceHFDataset()
+        assert list(_shard(ds, 2, 4)) == ["src-2"]
+        assert ds.called == (4, 2)
+
     def test_wandb_resume_config() -> None:
         parser = build_arg_parser()
         cfg = load_experiment(parser.parse_args([
@@ -4424,12 +4470,13 @@ def run_self_tests() -> int:
     check("evaluation coverage accounting", test_eval_accounting)
     check("repetition penalty is per-row", test_repetition_penalty_rows)
     check("phase presets preserve SFT resume state", test_phase_presets)
+    check("sharding falls back on single-source datasets", test_shard_fallback)
     check("W&B run id and resume config", test_wandb_resume_config)
     check("optional HF checkpoint upload config and helper", test_hf_upload)
 
     if failures:
         raise AssertionError(f"Self-tests failed: {failures}")
-    LOGGER.info("All %d self-tests passed", 18)
+    LOGGER.info("All %d self-tests passed", 19)
     return 0
 
 
