@@ -132,6 +132,7 @@ FORMAT_VERSION = 3            # bump when corpus layout or cleaning semantics ch
 DOC_SEP = b"\x00"             # document delimiter in corpus files (stripped from text)
 AUTO_RSS_FRACTION = 0.70      # of total/cgroup RAM, for ONE worker process
 MIN_AVAILABLE_GB = 0.75       # kill a worker if the machine has less than this free
+LINGER_GRACE_S = 15          # a worker that wrote its result but won't exit is killed after this
 RSS_SAFETY = 1.15             # multiplicative margin on projected memory
 EXPONENT_PAD = 0.08           # added to the fitted exponent b: two small slices give a noisy b, and a
                               # too-small b under-predicts exactly where it matters (far extrapolation)
@@ -276,10 +277,17 @@ def run_worker(
     )
     pump = threading.Thread(target=_pump, args=(proc.stdout, sys.stdout), daemon=True)
     pump.start()
-    peak, tripped, low_avail = 0.0, None, False
+    peak, tripped, low_avail, done_at = 0.0, None, False, None
     try:
         while proc.poll() is None:
             time.sleep(poll)
+            if result_path.exists():  # written atomically => the work is complete
+                done_at = done_at or time.time()
+                if time.time() - done_at > LINGER_GRACE_S:
+                    LOGGER.warning("%s worker finished but did not exit within %ds (lingering library "
+                                   "threads); terminating it", stage, LINGER_GRACE_S)
+                    proc.kill()
+                    break
             rss = current_rss_gb(proc.pid)
             if rss == rss:
                 peak = max(peak, rss)
@@ -301,7 +309,7 @@ def run_worker(
     pump.join(timeout=5)
     if tripped is not None:
         raise MemoryLimitExceeded(stage, tripped, rss_limit_gb, low_avail)
-    if proc.returncode != 0:
+    if proc.returncode != 0 and not (done_at is not None and result_path.exists()):
         hint = " (killed by the OS: out of memory?)" if proc.returncode in (-9, 137) else ""
         raise RuntimeError(f"{stage} worker failed with exit code {proc.returncode}{hint}")
     result = json.loads(result_path.read_text(encoding="utf-8"))
@@ -1314,8 +1322,20 @@ def cmd_train(args: argparse.Namespace) -> int:
             wb.finish()
 
 
+def _exit_now() -> None:
+    """Terminate immediately after a worker's results are safely on disk.
+
+    ``datasets`` streaming leaves non-daemon reader threads (retrying on file descriptors we closed
+    when a source hit its quota); a normal interpreter exit joins them and can stall for minutes."""
+    logging.shutdown()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(0)
+
+
 def cmd_collect(args: argparse.Namespace) -> int:
     run_collect(json.loads(Path(args.job).read_text(encoding="utf-8")))
+    _exit_now()
     return 0
 
 
