@@ -66,6 +66,8 @@ train:
 
 wandb_project: looped-depth-lm
 wandb_mode: disabled
+wandb_run_id: null
+wandb_resume: false
 eval_limit: null
 save_predictions: true
 eval_temperature: 0.0

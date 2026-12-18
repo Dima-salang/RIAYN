@@ -60,6 +60,8 @@ seed: 1026
 wandb: false
 wandb_project: looped-lm-tokenizer
 wandb_run_name: tokenizer-16k-train
+wandb_run_id: null       # reuse this run id across restarts (with wandb_resume)
 wandb_entity: null
 wandb_tags: null
 wandb_mode: online        # online | offline | disabled
+wandb_resume: false       # false/null = new run; true/allow = resume or create; must/never/auto
