@@ -289,6 +289,7 @@ python train_tokenizer.py train --config configs/tokenizer.yaml \
   --out modern_reasoning_tokenizer.json
 # optional W&B (standard logging still runs):
 #   --wandb --wandb-run-name tokenizer-16k   (set WANDB_API_KEY in env/secrets)
+#   resume a crashed run: add --wandb-run-id RUN_ID --wandb-resume [allow|must]
 ```
 
 Explicit CLI flags override YAML values. YAML keys are the long flag names
@@ -442,6 +443,8 @@ train:
   eval_every: 500
   checkpoint_every: 500
 wandb_mode: disabled
+wandb_run_id: null
+wandb_resume: false
 ```
 
 `--phase` supplies phase defaults (learning rate, step count, eval cadence) but
