@@ -301,6 +301,15 @@ On Windows, DataLoader workers use `spawn`, and streaming Hugging Face
 iterators cannot be pickled. The loader detects this and falls back to
 `num_workers=0` with a warning; use Linux/macOS for multi-worker streaming.
 
+On Linux/macOS, each training worker receives a disjoint shard. Hugging Face
+streaming datasets are iterated through `IterableDataset.iter`, which bypasses
+HF's own automatic worker re-sharding (iterating the dataset directly would
+shard it a second time inside each worker). When a source has fewer file shards
+than requested workers, `_shard` falls back to deterministic row-level
+round-robin so every worker still gets a balanced, disjoint share. Validation
+batches are built once in-process (`val_workers=0`) with a small shuffle buffer
+so the one-time holdout scan is not duplicated across forked workers.
+
 The old TinyCodes/TinyTextbooks links no longer resolve publicly. The
 pretraining mixture uses public `codeparrot-clean` and `finemath-3plus`
 instead. All source names are in `PRETRAIN_SPECS` and `SFT_SPECS`; edit those
@@ -343,6 +352,21 @@ python thesis_recursive_16_pretrain_v2.py train \
   --steps 50000 --batch-size 8 --grad-accum 8 \
   --output-dir runs --run-name recursive-16-pretrain
 ```
+
+Every YAML setting can also be passed as a CLI flag, including `num_workers`.
+Flags mirror the config path: `data.shuffle_buffer` → `--data-shuffle-buffer`,
+`model.d_model` → `--model-d-model`, `train.warmup_ratio` →
+`--train-warmup-ratio`, and top-level `eval_temperature` → `--eval-temperature`.
+Unambiguous short aliases are also available (`--shuffle-buffer`, `--d-model`,
+`--warmup-ratio`, `--num-workers`, ...). Booleans use a positive/negative pair,
+e.g. `--data-decontaminate` / `--no-data-decontaminate` and `--tf32` /
+`--no-tf32`. Run `python thesis_recursive_16_pretrain_v2.py --help` for the full
+list. CLI flags override values loaded from `--config`.
+
+For example, add `--num-workers 0` to disable DataLoader worker processes when
+debugging a `killed by signal: Killed` worker error; validation always builds
+its fixed batches in-process regardless of this setting. `--num-workers 0`
+also clears `prefetch_factor` for the run so the config remains valid.
 
 SFT from a pretrained checkpoint:
 

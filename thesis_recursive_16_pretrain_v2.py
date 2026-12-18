@@ -166,12 +166,13 @@ import os
 import random
 import re
 import tempfile
+import types
 from collections import deque
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator, Literal, Sequence
+from typing import Any, Callable, Iterable, Iterator, Literal, Sequence, Union, get_args, get_origin
 
 import numpy as np
 import torch
@@ -4372,6 +4373,66 @@ def run_self_tests() -> int:
             [{"text": "row1"}, {"text": "row3"}, {"text": "row5"}],
         ], hf_shards
 
+    def test_num_workers_cli_override() -> None:
+        parser = build_arg_parser()
+        cfg = load_experiment(parser.parse_args(["train", "--num-workers", "2"]))
+        assert cfg.data.num_workers == 2
+        assert cfg.data.prefetch_factor == 2  # DataConfig fills the default
+        with tempfile.TemporaryDirectory(prefix="workers-cfg-") as tmp:
+            path = Path(tmp) / "cfg.json"
+            path.write_text(json.dumps({
+                "data": {"num_workers": 2, "prefetch_factor": 2},
+            }), encoding="utf-8")
+            cfg = load_experiment(parser.parse_args([
+                "train", "--config", str(path), "--num-workers", "0",
+            ]))
+            assert cfg.data.num_workers == 0
+            assert cfg.data.prefetch_factor is None
+
+    def test_all_config_fields_have_cli_flags() -> None:
+        parser = build_arg_parser()
+        options = {opt for action in parser._actions for opt in action.option_strings}
+        for path, annotation in _config_field_paths():
+            if path in _MIRRORED_CONFIG_PATHS:
+                continue
+            namespaced = "--" + "-".join(path.split(".")).replace("_", "-")
+            flat = "--" + path.split(".")[-1].replace("_", "-")
+            assert namespaced in options or flat in options, path
+            if annotation is bool:
+                negative = ("--no-" + namespaced[2:], "--no-" + flat[2:])
+                assert negative[0] in options or negative[1] in options, path
+
+        def yaml_keys(value: dict[str, Any], prefix: str = "") -> list[str]:
+            keys: list[str] = []
+            for key, item in value.items():
+                dotted = f"{prefix}{key}"
+                if isinstance(item, dict):
+                    keys.extend(yaml_keys(item, dotted + "."))
+                else:
+                    keys.append(dotted)
+            return keys
+
+        configs_dir = Path(__file__).parent / "configs"
+        if yaml is not None and configs_dir.is_dir():
+            # Only the training script's configs; tokenizer.yaml belongs to
+            # train_tokenizer.py and is audited in that script's self-tests.
+            for config_file in configs_dir.glob("*.yaml"):
+                data = yaml.safe_load(config_file.read_text(encoding="utf-8")) or {}
+                for key in yaml_keys(data):
+                    if key in _MIRRORED_CONFIG_PATHS:
+                        continue
+                    flag = "--" + key.replace(".", "-").replace("_", "-")
+                    assert flag in options, (config_file.name, key)
+
+        cfg = load_experiment(parser.parse_args([
+            "train", "--data-shuffle-buffer", "7", "--train-lr", "0.000123",
+            "--no-tf32", "--no-save-predictions",
+        ]))
+        assert cfg.data.shuffle_buffer == 7
+        assert math.isclose(cfg.train.lr, 0.000123)
+        assert cfg.train.tf32 is False
+        assert cfg.save_predictions is False
+
     def test_wandb_resume_config() -> None:
         parser = build_arg_parser()
         cfg = load_experiment(parser.parse_args([
@@ -4535,12 +4596,14 @@ def run_self_tests() -> int:
     check("repetition penalty is per-row", test_repetition_penalty_rows)
     check("phase presets preserve SFT resume state", test_phase_presets)
     check("sharding falls back on single-source datasets", test_shard_fallback)
+    check("num_workers CLI override", test_num_workers_cli_override)
+    check("every config field and YAML key has a CLI flag", test_all_config_fields_have_cli_flags)
     check("W&B run id and resume config", test_wandb_resume_config)
     check("optional HF checkpoint upload config and helper", test_hf_upload)
 
     if failures:
         raise AssertionError(f"Self-tests failed: {failures}")
-    LOGGER.info("All %d self-tests passed", 19)
+    LOGGER.info("All %d self-tests passed", 21)
     return 0
 
 
@@ -4639,6 +4702,131 @@ def run_smoke_tests() -> int:
 # ---------------------------------------------------------------------------
 
 
+class _ConfigOverrideAction(argparse.Action):
+    """Store a generated CLI override as (dotted config path, value)."""
+
+    def __init__(self, option_strings, dest, path: str, **kwargs):
+        self.path = path
+        super().__init__(option_strings, dest, **kwargs)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        overrides = getattr(namespace, "config_overrides", None)
+        if overrides is None:
+            overrides = []
+            setattr(namespace, "config_overrides", overrides)
+        # With nargs=0 argparse passes an empty list to the action; the real
+        # value is in const (used by the generated boolean flag pairs).
+        value = self.const if self.nargs == 0 else values
+        overrides.append((self.path, value))
+
+
+def _config_field_paths() -> list[tuple[str, Any]]:
+    """Every writable config value, as (dotted path, annotation)."""
+    nested = {
+        "data": DataConfig,
+        "model": ModelConfig,
+        "train": TrainConfig,
+    }
+    paths: list[tuple[str, Any]] = []
+    for name, info in ExperimentConfig.model_fields.items():
+        if name in nested:
+            for subname, subinfo in nested[name].model_fields.items():
+                paths.append((f"{name}.{subname}", subinfo.annotation))
+        else:
+            paths.append((name, info.annotation))
+    return paths
+
+
+def _cli_arg_spec(annotation: Any) -> tuple[dict[str, Any], bool]:
+    """Map a Pydantic annotation to argparse kwargs and a bool-flag marker."""
+    origin = get_origin(annotation)
+    args = get_args(annotation)
+    if origin is Literal:
+        return {"type": str, "choices": list(args)}, False
+    if origin in (Union, types.UnionType):
+        non_none = [a for a in args if a is not type(None)]
+        if len(non_none) == 1:
+            spec, _ = _cli_arg_spec(non_none[0])
+            caster = spec.get("type", str)
+            spec["type"] = (
+                lambda value: None
+                if value.strip().lower() in {"none", "null", ""}
+                else caster(value)
+            )
+            return spec, False
+        # e.g. wandb_resume: bool | Literal[...]; defer validation to Pydantic.
+        return {"type": str}, False
+    if annotation is bool:
+        return {}, True
+    if annotation is int:
+        return {"type": int}, False
+    if annotation is float:
+        return {"type": float}, False
+    if annotation is str:
+        return {"type": str}, False
+    if origin in (list, tuple, set):
+        return {"type": str, "nargs": "+"}, False
+    return {"type": str}, False
+
+
+# These two model fields are mirrors of train.label_smoothing / train.z_loss;
+# ExperimentConfig._validate overwrites them from TrainConfig on every load.
+_MIRRORED_CONFIG_PATHS = frozenset({"model.label_smoothing", "model.z_loss"})
+
+
+def _add_all_config_flags(p: argparse.ArgumentParser) -> None:
+    """Add a CLI flag for every YAML/config field not already flagged above."""
+    used = {opt for action in p._actions for opt in action.option_strings}
+    for path, annotation in _config_field_paths():
+        if path in _MIRRORED_CONFIG_PATHS:
+            continue
+        spec, is_bool = _cli_arg_spec(annotation)
+        namespaced = "--" + "-".join(path.split(".")).replace("_", "-")
+        flat = "--" + path.split(".")[-1].replace("_", "-")
+        positive: list[str] = []
+        for opt in (namespaced, flat):
+            if opt not in used:
+                positive.append(opt)
+                used.add(opt)
+        if not positive:
+            continue
+        if is_bool:
+            p.add_argument(
+                *positive, dest="config_overrides", action=_ConfigOverrideAction,
+                path=path, nargs=0, const=True,
+                help=f"set {path} to true (default: from config)",
+            )
+            negative: list[str] = []
+            for opt in ("--no-" + namespaced[2:], "--no-" + flat[2:]):
+                if opt not in used:
+                    negative.append(opt)
+                    used.add(opt)
+            if negative:
+                p.add_argument(
+                    *negative, dest="config_overrides", action=_ConfigOverrideAction,
+                    path=path, nargs=0, const=False,
+                    help=f"set {path} to false (default: from config)",
+                )
+        else:
+            p.add_argument(
+                *positive, dest="config_overrides", action=_ConfigOverrideAction,
+                path=path, help=f"override config value {path}", **spec,
+            )
+
+
+def _apply_config_overrides(cfg: ExperimentConfig, overrides: Sequence[tuple[str, Any]]) -> None:
+    """Apply dotted-path CLI overrides after explicit flags, before validation."""
+    for path, value in overrides:
+        parts = path.split(".")
+        target: Any = cfg
+        for part in parts[:-1]:
+            target = getattr(target, part)
+        setattr(target, parts[-1], value)
+        if path == "data.num_workers" and value == 0:
+            # DataConfig rejects prefetch_factor != None with zero workers.
+            cfg.data.prefetch_factor = None
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="Looped-depth language model training, mining, and evaluation."
@@ -4665,6 +4853,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--batch-size", type=int, default=None)
     p.add_argument("--seq-len", type=int, default=None)
     p.add_argument("--grad-accum", type=int, default=None)
+    p.add_argument(
+        "--num-workers", type=int, default=None,
+        help="training DataLoader workers (0 disables worker processes; useful "
+             "for debugging worker OOM/kill errors; validation always uses 0)",
+    )
     p.add_argument("--device", type=str, default=None, help="auto, cpu, cuda, cuda:1, mps")
     p.add_argument("--precision", choices=["fp32", "fp16", "bf16"], default=None)
     p.add_argument("--seed", type=int, default=None)
@@ -4710,6 +4903,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--self-test", action="store_true", help="run CPU invariant tests and exit")
     p.add_argument("--smoke-test", action="store_true", help="run an offline end-to-end test and exit")
     p.add_argument("--verbose", action="store_true")
+    _add_all_config_flags(p)
     return p
 
 
@@ -4775,6 +4969,12 @@ def load_experiment(args: argparse.Namespace) -> ExperimentConfig:
         cfg.data.seq_len = args.seq_len
     if args.grad_accum is not None:
         cfg.data.grad_accum = args.grad_accum
+    if args.num_workers is not None:
+        cfg.data.num_workers = args.num_workers
+        # DataConfig rejects num_workers=0 with a non-null prefetch_factor.
+        # --num-workers 0 is a debugging override, so relax that config key.
+        if args.num_workers == 0:
+            cfg.data.prefetch_factor = None
     if args.precision:
         cfg.train.precision = args.precision
     if args.seed is not None:
@@ -4809,6 +5009,7 @@ def load_experiment(args: argparse.Namespace) -> ExperimentConfig:
         cfg.mine_limit = args.mine_limit
     if args.mine_samples is not None:
         cfg.mine_samples_per_prompt = args.mine_samples
+    _apply_config_overrides(cfg, getattr(args, "config_overrides", None) or [])
 
     if cfg.model.max_seq_len < cfg.data.seq_len:
         cfg.model.max_seq_len = cfg.data.seq_len

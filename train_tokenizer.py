@@ -1451,6 +1451,12 @@ def build_parser(train_defaults: dict[str, Any] | None = None) -> argparse.Argum
                    help="resume the W&B run given by --wandb-run-id: allow (default when no value "
                         "is given) resumes if it exists else creates it, must requires an existing "
                         "run, never/auto defer to W&B; omit to always start a new run")
+    # Keep the YAML schema and CLI in lockstep: every config field must map to
+    # a train-subparser destination, so no YAML key is silently unoverridable.
+    expected_dests = {dest for dest, _ in TOKENIZER_CONFIG_FIELDS.values()}
+    missing_dests = expected_dests - {a.dest for a in t._actions}
+    if missing_dests:
+        raise AssertionError(f"TOKENIZER_CONFIG_FIELDS without a CLI flag: {sorted(missing_dests)}")
     t.set_defaults(fn=cmd_train)
     if train_defaults:
         t.set_defaults(**train_defaults)  # YAML values are defaults, so explicit CLI flags win
