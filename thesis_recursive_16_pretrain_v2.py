@@ -1743,7 +1743,32 @@ class DatasetSpec:
     revision: str | None = None
 
 
-def _shard(stream: Iterable[Any], shard_id: int, num_shards: int) -> Iterable[Any]:
+def _iter_hf_rows(dataset: Any, batch_size: int = 64) -> Iterator[dict[str, Any]]:
+    """Iterate rows of a streaming HF dataset without PyTorch's worker sharding.
+
+    ``datasets.IterableDataset.__iter__`` calls ``_iter_pytorch`` whenever it
+    is consumed inside a PyTorch DataLoader worker, splitting its source shards
+    *again* by worker id.  Since ``TokenMixture`` already assigned a shard via
+    ``_shard``, that second split drops/duplicates shards and logs "Too many
+    dataloader workers".  ``IterableDataset.iter(batch_size=...)`` walks the
+    examples iterable directly and bypasses the worker split.
+    """
+    if not hasattr(dataset, "iter"):
+        yield from dataset
+        return
+    for batch in dataset.iter(batch_size=batch_size):
+        columns = list(batch)
+        if not columns:
+            continue
+        n = len(batch[columns[0]])
+        for i in range(n):
+            yield {column: batch[column][i] for column in columns}
+
+
+def _shard(
+    stream: Any, shard_id: int, num_shards: int,
+    iterate: Callable[[Any], Iterable[Any]] | None = None,
+) -> Iterable[Any]:
     """Shard a stream across workers/ranks.
 
     ``IterableDataset.shard`` partitions *source shards* (usually dataset files),
@@ -1753,14 +1778,18 @@ def _shard(stream: Iterable[Any], shard_id: int, num_shards: int) -> Iterable[An
     there are enough source shards; otherwise fall back to deterministic
     element-level round-robin so every worker still gets a disjoint, balanced
     share (e.g. datasets stored as one parquet file).
+
+    ``iterate`` lets Hugging Face factories pass :func:`_iter_hf_rows` so the
+    result bypasses HF's automatic DataLoader-worker reshading.
     """
+    rows = iterate or iter
     if num_shards <= 1:
-        return stream
+        return rows(stream)
     if hasattr(stream, "shard"):
         source_shards = getattr(stream, "num_shards", None)
         if isinstance(source_shards, int) and source_shards >= num_shards:
             try:
-                return stream.shard(num_shards=num_shards, index=shard_id)
+                return rows(stream.shard(num_shards=num_shards, index=shard_id))
             except (IndexError, ValueError) as exc:
                 LOGGER.debug("IterableDataset.shard failed (%s); using example-level round-robin", exc)
         else:
@@ -1768,7 +1797,7 @@ def _shard(stream: Iterable[Any], shard_id: int, num_shards: int) -> Iterable[An
                 "Sharding at the example level: %s has %s source shard(s) < %d requested",
                 type(stream).__name__, source_shards, num_shards,
             )
-    return (x for i, x in enumerate(stream) if i % num_shards == shard_id)
+    return (x for i, x in enumerate(rows(stream)) if i % num_shards == shard_id)
 
 
 def hf_text_factory(
@@ -1779,8 +1808,7 @@ def hf_text_factory(
         from datasets import load_dataset
 
         ds = load_dataset(path, name, split=split, streaming=True, revision=revision)
-        ds = _shard(ds, shard_id, num_shards)
-        for row in ds:
+        for row in _shard(ds, shard_id, num_shards, iterate=_iter_hf_rows):
             text = row.get(text_key)
             if isinstance(text, str) and len(text.strip()) >= min_chars:
                 yield text
@@ -1794,8 +1822,7 @@ def hf_chat_factory(path: str, name: str | None, converter: Callable[[dict], Cha
         from datasets import load_dataset
 
         ds = load_dataset(path, name, split=split, streaming=True, revision=revision)
-        ds = _shard(ds, shard_id, num_shards)
-        for row in ds:
+        for row in _shard(ds, shard_id, num_shards, iterate=_iter_hf_rows):
             messages = converter(row)
             if messages:
                 yield messages
@@ -1940,8 +1967,7 @@ def _text_converter_factory(path: str, name: str | None, converter: Callable[[di
         from datasets import load_dataset
 
         ds = load_dataset(path, name, split=split, streaming=True, revision=revision)
-        ds = _shard(ds, shard_id, num_shards)
-        for row in ds:
+        for row in _shard(ds, shard_id, num_shards, iterate=_iter_hf_rows):
             text = converter(row)
             if text:
                 yield text
@@ -2024,6 +2050,13 @@ def _filtered_source(
     )
     removed = 0
     for item in stream:
+        # Check the cheap document-content holdout first: for holdout=True it
+        # skips ~99% of documents without running the much more expensive
+        # 13-gram decontamination hashes; for holdout=False only ~1% of the
+        # hash checks are wasted on held-out documents.
+        bucket = _doc_bucket(spec.name, item, 1000)
+        if (bucket < holdout_permille) != holdout:
+            continue
         if decontam_blocklist and _is_contaminated(
             item, decontam_ngram, decontam_blocklist
         ):
@@ -2034,9 +2067,7 @@ def _filtered_source(
                     removed, spec.name,
                 )
             continue
-        bucket = _doc_bucket(spec.name, item, 1000)
-        if (bucket < holdout_permille) == holdout:
-            yield item
+        yield item
     if removed:
         LOGGER.info(
             "Decontamination removed %d document(s) total from %s on this pass",
@@ -2518,6 +2549,11 @@ def build_dataloaders(
             data.decontaminate_benchmarks, data.decontaminate_ngram
         )
 
+    # Validation is a fixed set of `val_batches` built once at startup, so a
+    # large shuffle buffer only makes each holdout worker scan (buffer_size /
+    # val_batches) times more of the stream before producing the first batch.
+    val_shuffle_buffer = 1
+
     if cfg.train.phase == "pretrain":
         train_ds = TokenMixture(
             text_specs, tokenizer, data.seq_len, data.shuffle_buffer, cfg.train.seed,
@@ -2528,7 +2564,7 @@ def build_dataloaders(
             decontam_ngram=data.decontaminate_ngram,
         )
         val_ds = TokenMixture(
-            text_specs, tokenizer, data.seq_len, data.shuffle_buffer, cfg.train.seed,
+            text_specs, tokenizer, data.seq_len, val_shuffle_buffer, cfg.train.seed,
             split="train", holdout=True, holdout_permille=data.holdout_permille,
             rank=rank, world_size=world_size,
             tokenizer_batch_size=data.tokenizer_batch_size,
@@ -2545,7 +2581,7 @@ def build_dataloaders(
             decontam_ngram=data.decontaminate_ngram,
         )
         val_ds = ChatSFTMixture(
-            chat_specs, tokenizer, data.seq_len, data.shuffle_buffer, cfg.train.seed,
+            chat_specs, tokenizer, data.seq_len, val_shuffle_buffer, cfg.train.seed,
             split="train", holdout=True, holdout_permille=data.holdout_permille,
             rank=rank, world_size=world_size,
             decontam_blocklist=decontam_blocklist,
@@ -2556,10 +2592,15 @@ def build_dataloaders(
         )
 
     train_loader = make_loader(train_ds, data, collate, cfg.train.seed, True, pin)
-    val_loader = make_loader(val_ds, data, collate, cfg.train.seed + 17, False, pin)
+    # Build validation batches in-process.  Forking DataLoader workers for a
+    # short one-time holdout scan multiplies memory, duplicates scans of
+    # single-shard sources, and has no throughput benefit.
+    val_data = data.model_copy(update={"num_workers": 0, "prefetch_factor": None})
+    val_loader = make_loader(val_ds, val_data, collate, cfg.train.seed + 17, False, pin)
     val_batches = build_val_batches(val_loader, data.val_batches)
     LOGGER.info(
-        "Data ready: seq_len=%d, batch=%d, grad_accum=%d, workers=%d, val_batches=%d",
+        "Data ready: seq_len=%d, batch=%d, grad_accum=%d, train_workers=%d, "
+        "val_workers=0, val_batches=%d",
         data.seq_len, data.batch_size, data.grad_accum, data.num_workers, len(val_batches),
     )
     return train_loader, val_batches
@@ -4307,6 +4348,29 @@ def run_self_tests() -> int:
         ds = MultiSourceHFDataset()
         assert list(_shard(ds, 2, 4)) == ["src-2"]
         assert ds.called == (4, 2)
+
+        class AutoShardingHFDataset:
+            """Fake HF IterableDataset that fails if __iter__ is used in a worker."""
+
+            num_shards = 1
+
+            def __iter__(self) -> Iterator[dict[str, str]]:
+                raise AssertionError("HF worker auto-sharding path was used")
+
+            def iter(self, batch_size: int = 1) -> Iterator[dict[str, list[str]]]:
+                rows = [{"text": f"row{i}"} for i in range(6)]
+                for start in range(0, len(rows), batch_size):
+                    chunk = rows[start:start + batch_size]
+                    yield {key: [r[key] for r in chunk] for key in chunk[0]}
+
+        hf_shards = [
+            list(_shard(AutoShardingHFDataset(), i, 2, iterate=_iter_hf_rows))
+            for i in range(2)
+        ]
+        assert hf_shards == [
+            [{"text": "row0"}, {"text": "row2"}, {"text": "row4"}],
+            [{"text": "row1"}, {"text": "row3"}, {"text": "row5"}],
+        ], hf_shards
 
     def test_wandb_resume_config() -> None:
         parser = build_arg_parser()
