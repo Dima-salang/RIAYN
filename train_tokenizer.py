@@ -909,7 +909,8 @@ class WandbLogger:
 
     def __init__(self, *, run_name: str | None, project: str, entity: str | None,
                  token: str | None, mode: str, tags: Sequence[str] | None,
-                 config: dict[str, Any]) -> None:
+                 config: dict[str, Any], run_id: str | None = None,
+                 resume: str | None = None) -> None:
         self.run: Any | None = None
         if mode == "disabled":
             return
@@ -921,8 +922,15 @@ class WandbLogger:
         try:
             if token and mode != "offline":
                 wandb.login(key=token, relogin=True)
-            self.run = wandb.init(project=project, name=run_name or None, entity=entity or None,
-                                  mode=mode, tags=list(tags) if tags else None, config=config)
+            init_kwargs: dict[str, Any] = {
+                "project": project, "name": run_name or None, "entity": entity or None,
+                "mode": mode, "tags": list(tags) if tags else None, "config": config,
+            }
+            if run_id:
+                init_kwargs["id"] = run_id
+            if resume:
+                init_kwargs["resume"] = resume
+            self.run = wandb.init(**init_kwargs)
         except Exception as exc:
             LOGGER.warning("W&B logging disabled: %s", exc)
             self.run = None
@@ -1003,8 +1011,11 @@ TOKENIZER_CONFIG_FIELDS: dict[str, tuple[str, str]] = {
     "wandb_entity": ("wandb_entity", "str_or_none"),
     "wandb_tags": ("wandb_tags", "str_list_or_none"),
     "wandb_mode": ("wandb_mode", "choice"),
+    "wandb_run_id": ("wandb_run_id", "str_or_none"),
+    "wandb_resume": ("wandb_resume", "wandb_resume"),
 }
 _WANDB_MODES = ("online", "offline", "disabled")
+_WANDB_RESUME_MODES = ("allow", "must", "never", "auto")
 
 
 def _coerce_config_value(path: Path, key: str, value: Any, kind: str) -> Any:
@@ -1044,6 +1055,14 @@ def _coerce_config_value(path: Path, key: str, value: Any, kind: str) -> Any:
         if isinstance(value, list) and all(isinstance(x, str) for x in value):
             return list(value)
         fail("a string, a list of strings" + (" or null" if kind == "str_list_or_none" else ""))
+    if kind == "wandb_resume":
+        if value is None or value is False:
+            return None
+        if value is True:
+            return "allow"
+        if isinstance(value, str) and value in _WANDB_RESUME_MODES:
+            return value
+        fail("a boolean, null, or one of " + ", ".join(_WANDB_RESUME_MODES))
     if kind == "choice":
         if value not in _WANDB_MODES:
             fail("one of " + ", ".join(_WANDB_MODES))
@@ -1147,7 +1166,8 @@ def cmd_train(args: argparse.Namespace) -> int:
         wb_config.update({"memory/total_ram_gb": total_ram, "memory/rss_limit_gb": rss_limit})
         wb = WandbLogger(run_name=args.wandb_run_name, project=args.wandb_project,
                          entity=args.wandb_entity, token=args.wandb_token, mode=args.wandb_mode,
-                         tags=args.wandb_tags, config=wb_config)
+                         tags=args.wandb_tags, config=wb_config,
+                         run_id=args.wandb_run_id, resume=args.wandb_resume)
     last_tick = {"t": 0.0}
 
     def tick(rss: float) -> None:
@@ -1392,7 +1412,7 @@ def build_parser(train_defaults: dict[str, Any] | None = None) -> argparse.Argum
     t.add_argument("--no-dedup", action="store_true", help="keep exact duplicate documents")
     t.add_argument("--max-rss-gb", type=float, default=0.0,
                    help="per-worker peak-RAM budget in GiB; the corpus is trimmed if calibration "
-                        "projects more and a worker is killed if it exceeds it. 0 = auto (%d%% of "
+                        "projects more and a worker is killed if it exceeds it. 0 = auto (%d%%%% of "
                         "total/cgroup RAM), negative = disabled" % int(AUTO_RSS_FRACTION * 100))
     t.add_argument("--no-calibrate", action="store_true", help="skip the two-slice memory calibration")
     t.add_argument("--calibration-chars", type=int, nargs="+", default=[4_000_000, 12_000_000],
@@ -1419,11 +1439,18 @@ def build_parser(train_defaults: dict[str, Any] | None = None) -> argparse.Argum
                    help="also log corpus/tokenizer metrics to Weights & Biases")
     t.add_argument("--wandb-project", default="looped-lm-tokenizer")
     t.add_argument("--wandb-run-name", default=None, help="W&B run name (default: auto-generated)")
+    t.add_argument("--wandb-run-id", default=None,
+                   help="W&B run ID to reuse (with --wandb-resume) or to fix deterministically")
     t.add_argument("--wandb-token", default=None,
                    help="W&B API key; prefer WANDB_API_KEY in the environment (CLI values leak via history)")
     t.add_argument("--wandb-entity", default=None)
     t.add_argument("--wandb-tags", nargs="*", default=None)
     t.add_argument("--wandb-mode", choices=list(_WANDB_MODES), default="online", help="'disabled' skips W&B")
+    t.add_argument("--wandb-resume", nargs="?", const="allow", default=None,
+                   choices=list(_WANDB_RESUME_MODES),
+                   help="resume the W&B run given by --wandb-run-id: allow (default when no value "
+                        "is given) resumes if it exists else creates it, must requires an existing "
+                        "run, never/auto defer to W&B; omit to always start a new run")
     t.set_defaults(fn=cmd_train)
     if train_defaults:
         t.set_defaults(**train_defaults)  # YAML values are defaults, so explicit CLI flags win
