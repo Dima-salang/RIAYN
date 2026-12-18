@@ -1,56 +1,65 @@
-# Tokenizer training config for train_tokenizer.py.
+# Tokenizer training config for train_tokenizer.py (v2, memory-safe pipeline).
 #
-# Use with:
 #   python train_tokenizer.py train --config configs/tokenizer.yaml
 #
 # Any explicit CLI flag overrides the value loaded from this file, e.g.:
 #   python train_tokenizer.py train --config configs/tokenizer.yaml \
 #       --max-chars 5000000 --wandb --wandb-run-name tokenizer-debug
 #
-# Keys are the long CLI flag names with '-' replaced by '_', except that the
-# negated flags use positive names:
-#   split_digits: true    (CLI: --no-split-digits sets it false)
-#   decontaminate: true   (CLI: --no-decontaminate sets it false)
-# Unknown keys and wrong types are rejected.  Do not store a W&B API token
-# here; set WANDB_API_KEY in the environment or pass --wandb-token on the CLI.
+# Keys are the long CLI flag names with '-' replaced by '_', except that negated
+# flags use positive names (CLI --no-X  <->  YAML X: false):
+#   split_digits, decontaminate, dedup, keep_corpus, reuse_corpus, calibrate
+# Unknown keys and wrong types are rejected.  Never put a W&B token here; use
+# WANDB_API_KEY in the environment or --wandb-token on the CLI.
 
-# Output tokenizer file (and <out>.meta.json alongside it)
 out: modern_reasoning_tokenizer.json
 vocab_size: 16384
 
-# Corpus: thesis mixture (needs --thesis-module), or explicit local files/dirs.
+# ---- corpus: thesis mixture (needs thesis_module) or local files/dirs ----
 thesis_module: thesis_recursive_16_pretrain_v2.py
 corpus: null              # e.g. [./my_texts] to train on local text only
-glob: "*"                 # file pattern when --corpus contains directories
+glob: "*"
 
-# Corpus size and sampling
-max_chars: 100000000      # 100M chars is ample for a 16k vocabulary; 200M doubles RAM/time
+# ---- disk work area (collected corpus + worker job files) ----
+work_dir: tokenizer_work  # must be on DISK (not /dev/shm); on Colab the default is fine
+keep_corpus: true         # keep the collected corpus so reruns skip re-downloading
+reuse_corpus: true        # reuse it when the corpus settings and thesis file are unchanged
+
+# ---- corpus size and sampling ----
+max_chars: 100000000      # exact char budget, split across sources by weight
 max_doc_chars: 20000
-chat_fraction: 0.10       # share of rendered SFT chat transcripts in the mixture
+chat_fraction: 0.10       # share of rendered SFT chat transcripts
 min_frequency: 2
-reserved: 0               # extra reserved special tokens
+reserved: 0
 
-# Memory safety (the BPE trainer's RAM scales with DISTINCT words, and peaks
-# after the corpus has been read; see the script docstring)
-max_word_chars: 100       # drop unbroken non-space runs longer than this (base64, hashes)
-max_rss_gb: 0             # peak-RAM budget in GB; 0 = auto (60% of RAM), -1 = off
+# ---- cleaning that shrinks the BPE word table (the real RAM driver) ----
+max_word_chars: 64        # drop unbroken non-space runs longer than this; 0 = keep all
+max_compress_ratio: 0.70  # drop docs >=1 KB that zlib can't compress below this ratio; 0 = off
+dedup: true               # drop exact duplicate documents
 
-# Tokenizer design
-split_digits: true        # split digits individually for arithmetic
-nfc: false                # NFC normalization makes decode lossy for non-NFC text
+# ---- memory safety ----
+max_rss_gb: 0             # per-worker RAM budget in GB; 0 = auto (70% of RAM), -1 = off
+calibrate: true           # fit extra_rss = a * chars^b on two slices, trim the corpus to fit
+calibration_chars: [4000000, 12000000]
+max_retries: 3            # if the watchdog still stops the final fit: retry on 60% of the corpus
+threads: 0                # trainer threads; 0 = auto, 1 = lowest peak RAM (slower)
+max_token_length: 0       # forbid merges longer than N chars (0 = off; tokenizers >= 0.15)
+
+# ---- tokenizer design ----
+split_digits: true
+nfc: false
 decontaminate: true       # 13-gram benchmark decontamination; false is debug-only
 
-# Held-out evaluation for the report and W&B metrics
-eval_every: 50            # hold out every Nth document
+# ---- held-out report ----
+eval_every: 50            # hold out every Nth cleaned doc of each source
 eval_cap_chars: 5000000
-dims: [384, 512, 768]     # d_model values for embedding-parameter table
+dims: [384, 512, 768]
 seed: 1026
 
-# Optional Weights & Biases logging (standard logging still runs).
-# API key: WANDB_API_KEY env/secrets, or --wandb-token on the CLI.
-wandb: false             # true enables W&B (CLI: --wandb)
+# ---- optional Weights & Biases (orchestrator only; standard logging always runs) ----
+wandb: false
 wandb_project: looped-lm-tokenizer
-wandb_run_name: tokenizer-16k-train     # e.g. tokenizer-16k (default: auto-generated)
+wandb_run_name: tokenizer-16k-train
 wandb_entity: null
-wandb_tags: null          # e.g. [tokenizer, 16k]
+wandb_tags: null
 wandb_mode: online        # online | offline | disabled

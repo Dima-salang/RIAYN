@@ -1,107 +1,87 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Train the byte-level BPE tokenizer for the looped-depth language models.
+Train the byte-level BPE tokenizer for the looped-depth language models,
+memory-safely (built for Colab-class machines).
 
 Why a custom tokenizer
 ----------------------
-For a small model the vocabulary is a *parameter* budget decision, not a free
-choice.  With tied embeddings the embedding matrix costs ``V * d_model``
-parameters and the LM head costs ``V * d_model`` FLOPs per token per supervised
-depth.  At d_model=512 and 8 unique blocks (~22.6M block parameters):
+For a small model the vocabulary is a *parameter* budget decision.  With tied
+embeddings the embedding matrix costs ``V * d_model`` parameters and the LM head
+``V * d_model`` FLOPs per token per supervised depth.  At d_model=512 and 8
+unique blocks (~22.6M block parameters):
 
     V = 16,384  ->   8.4M embedding parameters
     V = 32,768  ->  16.8M
     V = 50,257  ->  25.7M   (GPT-2: more than all the transformer blocks)
     V = 151,669 ->  77.7M   (Qwen3)
 
-Design (every choice maps to a requirement of the thesis code)
----------------------------------------------------------------
-* Byte-level BPE with the full 256-byte initial alphabet: no <unk>, lossless
-  round trip for any UTF-8 text, so ``decode(encode(x)) == x``.
-* Digits are split individually (Digits(individual_digits=True)).  Number
-  tokenization measurably affects arithmetic (Singh & Strouse, 2024); single
-  digits give every number the same aligned representation, which is what the
-  GSM8K-style training data needs.  Cost: longer sequences for numeric text.
-* ``<|endoftext|>`` is id 0 and is the only true special token.  The thesis
-  code reuses EOS as padding, and its loader infers ``<|endoftext|>`` from a
-  bare tokenizer.json (no tokenizer_config.json is needed).
-* The think delimiters are added as *non-special* tokens: one id each, never
-  split by BPE, and they SURVIVE ``decode(..., skip_special_tokens=True)``.
-  The evaluation code (``extract_after_think``) searches decoded text for the
-  end-of-thinking marker; if it were a special token it would be stripped.
-* Exactly ``--vocab-size`` tokens in total (default 16,384 = the default
-  ``ModelConfig.vocab_size``), so no embedding rows are wasted.
-* The tokenizer corpus is the thesis mixture itself (same sources, same
-  weights, train split only, validation holdout excluded, benchmark n-gram
-  decontamination applied), with a fraction of rendered chat transcripts so
-  "User:", "Assistant:", "\\boxed{" and "The final answer is" become single
-  tokens or short merges.
+Tokenizer design (unchanged from v1; each choice maps to the thesis code)
+-------------------------------------------------------------------------
+* Byte-level BPE, full 256-byte alphabet: no <unk>, ``decode(encode(x)) == x``.
+* Digits split individually (Singh & Strouse, 2024) for aligned number tokens.
+* ``<|endoftext|>`` is id 0 and the only true special token.
+* Think delimiters are *non-special* added tokens: atomic in encode(), and they
+  SURVIVE ``decode(..., skip_special_tokens=True)``.
+* Exactly ``--vocab-size`` tokens (default 16,384): no wasted embedding rows.
+* Corpus = the thesis mixture (train split, validation holdout excluded,
+  benchmark n-gram decontamination), plus rendered chat transcripts.
 
-Memory behaviour (important on Colab / small machines)
-------------------------------------------------------
-The BPE trainer's memory is NOT used while text is being collected.  It is used
-afterwards, in the merge phase, and it scales with the number of *distinct*
-pre-tokenized words (not characters).  Ordinary prose saturates quickly;
-base64 blobs, hashes, minified code and generated data keep producing new
-words, so a small share of such text can multiply peak RAM.  (Measured on a
-30M-character corpus of random base64/identifiers: 0.16 GB when collection
-ended, 2.3 GB at the peak.)  This script therefore:
+Where the RAM went, and what v2 does about it
+---------------------------------------------
+The Rust BPE trainer's memory is not used while text is collected; it peaks in
+the merge phase and scales with the number of DISTINCT pre-tokenized words
+(roughly 25-60 bytes per character of distinct-word text).  v1 stacked that
+peak on top of everything else living in one process: the thesis module's heavy
+imports (torch, transformers, wandb), ~15 concurrently open HF streams, the whole
+corpus as a Python list, and the heap left over from a calibration training run
+(glibc does not return freed Rust allocations to the OS).
 
-* drops unbroken non-space runs longer than ``--max-word-chars`` (default 100):
-  they never become useful tokens but each one is a never-repeating word;
-* collects the corpus into memory first and releases the dataset streams, so
-  streaming buffers do not coexist with the trainer's peak;
-* calibrates: trains on a 4M-character slice, measures peak RSS per character,
-  and, if the projection for the full corpus exceeds ``--max-rss-gb`` (default:
-  60% of total/cgroup RAM), shortens the corpus to fit.  The projection is
-  linear in characters, which over-estimates (distinct words grow sub-linearly),
-  so it errs on the safe side.  ``--max-rss-gb -1`` disables the check.
+v2 runs three isolated stages, communicating through files in ``--work-dir``:
+
+  1. ``_collect`` worker  imports the thesis module, streams ONE source at a time
+                          (never ~15 open streams), cleans each document and
+                          appends it to an on-disk corpus.  Exits => all of its
+                          memory (torch, HF buffers, decontamination blocklist)
+                          returns to the OS.
+  2. ``_fit`` workers     (calibration + final) read the corpus from disk through
+                          a generator: no Python copy of the corpus, no datasets,
+                          no torch.  Each is a fresh process, so measurements are
+                          clean and nothing is retained between runs.
+  3. orchestrator         (this process, ~100 MB) supervises children, kills any
+                          child whose RSS crosses the limit (the session survives),
+                          retries with a smaller corpus, then verifies and reports.
+
+Other savings / fixes:
+* Sources are collected to exact CHARACTER quotas (v1 sampled sources by document
+  count, so long-document sources silently dominated the mix).  A source that
+  fails or runs dry hands its shortfall to the next one.
+* Cleaning removes what only inflates the word table: unbroken runs longer than
+  ``--max-word-chars`` (default 64), high-entropy documents (base64/hex/hashes,
+  detected with a zlib ratio; ``--max-compress-ratio``), and exact duplicates.
+* Calibration fits peak-RSS = a * chars^b on two slices (b in [0.5, 1], Heaps-law
+  growth) instead of assuming linear growth, so the corpus is trimmed far less.
+* Corpus and per-source stats are reused across runs (``--work-dir``), so tuning
+  memory settings does not re-download anything.
+* ``MALLOC_ARENA_MAX=2`` for the trainer curbs glibc arena fragmentation.
 
 Usage
 -----
-    # Real run: streams the thesis mixture (needs `datasets` + network)
-    python train_tokenizer.py train \
-        --thesis-module thesis_recursive_16_pretrain_v2.py \
-        --out modern_reasoning_tokenizer.json --vocab-size 16384 \
-        --max-chars 100000000
-
-    # Config-driven run (all train flags can live in a YAML file)
     python train_tokenizer.py train --config configs/tokenizer.yaml
-    # Any explicit CLI flag overrides the YAML value, e.g.:
-    python train_tokenizer.py train --config configs/tokenizer.yaml \
-        --wandb --wandb-run-name tokenizer-16k
-
-    # Optional Weights & Biases logging (standard logging still runs)
-    python train_tokenizer.py train \
-        --thesis-module thesis_recursive_16_pretrain_v2.py \
-        --out modern_reasoning_tokenizer.json \
-        --wandb --wandb-run-name tokenizer-16k
-    # Prefer WANDB_API_KEY in the environment over --wandb-token, which can
-    # leak through shell history or process listings.  Tokens are rejected in
-    # YAML config files.
-
-    # Offline / custom text (no thesis module needed)
-    python train_tokenizer.py train --corpus ./my_texts --out tok.json
-
-    # Re-inspect any tokenizer.json
+    python train_tokenizer.py train --thesis-module thesis_recursive_16_pretrain_v2.py \
+        --out modern_reasoning_tokenizer.json --vocab-size 16384 --max-chars 100000000
+    python train_tokenizer.py train --corpus ./my_texts --out tok.json    # local text
     python train_tokenizer.py inspect --tokenizer modern_reasoning_tokenizer.json
 
-    # Tokenizer YAML config (keys = CLI flags with '-' -> '_'):
-    #   out, vocab_size, thesis_module, corpus, glob, max_chars, max_doc_chars,
-    #   max_word_chars, max_rss_gb, chat_fraction, min_frequency, reserved,
-    #   split_digits, nfc, decontaminate, eval_every, eval_cap_chars, dims,
-    #   seed, wandb, wandb_project, wandb_run_name, wandb_entity, wandb_tags,
-    #   wandb_mode
-    # Negated CLI flags are written positively in YAML:
-    #   split_digits: true       (default; --no-split-digits => false)
-    #   decontaminate: true      (default; --no-decontaminate => false)
-    # See configs/tokenizer.yaml for a commented example.
+In Colab run it as ``!python train_tokenizer.py train ...`` (child output is
+forwarded either way).  Prefer WANDB_API_KEY in the environment over
+--wandb-token; tokens are rejected in YAML.  All train flags can live in YAML
+(keys = long flag names with '-' -> '_'; negated flags are positive, e.g.
+``dedup: true`` for ``--no-dedup``).  See configs/tokenizer.yaml.
 
-Dependencies: ``pip install tokenizers pyyaml psutil``  (``pyyaml`` is only
-needed for ``--config``; ``psutil`` improves memory readings but a /proc
-fallback exists; ``datasets`` + the thesis module's own dependencies for the
-real run; ``transformers`` is optional and only used for an extra load check).
+Dependencies: ``pip install tokenizers pyyaml psutil`` (+ ``datasets`` and the
+thesis module's dependencies for the real run; they are only imported by the
+collect worker).
 
 References: Sennrich et al. (2016) BPE; Wang et al. (2020) byte-level BPE;
 Singh & Strouse (2024) Tokenization counts; Tao et al. (2024) Scaling Laws with
@@ -117,14 +97,17 @@ import importlib.util
 import inspect
 import json
 import logging
+import math
 import os
-import random
 import re
+import shutil
+import subprocess
 import sys
 import threading
 import time
-from collections import defaultdict
+import zlib
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, Iterator, Sequence
 
 from tokenizers import AddedToken, Tokenizer, decoders, models, normalizers
@@ -132,38 +115,65 @@ from tokenizers import pre_tokenizers, processors, trainers
 
 LOGGER = logging.getLogger("train-tokenizer")
 
+try:
+    SCRIPT_PATH: Path | None = Path(__file__).resolve()
+except NameError:  # exec()'d inside a notebook cell
+    SCRIPT_PATH = None
+
 EOS_TOKEN = "<|endoftext|>"
-# Must equal THINK_START / THINK_END in the thesis module.  When a thesis module
-# is supplied its constants override these, so the two can never drift apart.
+# Overridden by the thesis module's THINK_START / THINK_END when one is supplied
+# (the collect worker records them in the corpus manifest, so they cannot drift).
 DEFAULT_THINK_START = "<think>"
 DEFAULT_THINK_END = "<｜end▁of▁thinking｜>"
 
-# Share of total (cgroup-aware) RAM the whole process may reach at its peak.
-AUTO_RSS_FRACTION = 0.60
-# Calibration: train on this many characters to measure peak RSS per character.
-CALIBRATION_CHARS = 4_000_000
-# Skip calibration when the whole corpus is barely larger than the slice.
-MIN_CALIBRATION_TOTAL = 6_000_000
+FORMAT_VERSION = 2            # bump when corpus layout or cleaning semantics change
+DOC_SEP = b"\x00"             # document delimiter in corpus files (stripped from text)
+AUTO_RSS_FRACTION = 0.70      # of total/cgroup RAM, for ONE worker process
+MIN_AVAILABLE_GB = 0.75       # kill a worker if the machine has less than this free
+RSS_SAFETY = 1.15             # multiplicative margin on projected memory
+EXPONENT_PAD = 0.08           # added to the fitted exponent b: two small slices give a noisy b, and a
+                              # too-small b under-predicts exactly where it matters (far extrapolation)
+ENTROPY_CHECK_MIN_BYTES = 1000  # shorter documents compress too poorly to judge
 
 
 # ---------------------------------------------------------------------------
-# Memory monitoring
+# Memory utilities
 # ---------------------------------------------------------------------------
 
 
-def current_rss_gb() -> float:
-    """Resident set size of this process in GiB (NaN if unavailable)."""
+def current_rss_gb(pid: int | None = None) -> float:
+    """Resident set size of a process (default: this one) in GiB; NaN if unknown."""
     try:
         import psutil
 
-        return psutil.Process().memory_info().rss / 2**30
+        return psutil.Process(pid or os.getpid()).memory_info().rss / 2**30
     except Exception:
         pass
     try:
-        with open("/proc/self/statm", encoding="utf-8") as fh:
+        with open(f"/proc/{pid or 'self'}/statm", encoding="utf-8") as fh:
             return int(fh.read().split()[1]) * os.sysconf("SC_PAGE_SIZE") / 2**30
     except Exception:
         return float("nan")
+
+
+def peak_rss_gb() -> float:
+    """Exact peak RSS of this process (kernel high-water mark), GiB; NaN if unknown."""
+    try:
+        import resource
+
+        kb_or_bytes = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return kb_or_bytes / (2**30 if sys.platform == "darwin" else 2**20)
+    except Exception:
+        return float("nan")
+
+
+def available_ram_gb() -> float | None:
+    try:
+        import psutil
+
+        return psutil.virtual_memory().available / 2**30
+    except Exception:
+        return None
 
 
 def _cgroup_limit_gb() -> float | None:
@@ -197,45 +207,8 @@ def total_ram_gb() -> float:
     return min(candidates) if candidates else float("nan")
 
 
-class RssMonitor:
-    """Background RSS sampler that tracks the peak, including inside the Rust
-    trainer (which releases the GIL, so the thread keeps running)."""
-
-    def __init__(self, interval: float = 0.25) -> None:
-        self.interval = interval
-        self.last_gb = current_rss_gb()
-        self.peak_gb = self.last_gb if self.last_gb == self.last_gb else 0.0
-        self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._run, name="rss-monitor", daemon=True)
-
-    def start(self) -> "RssMonitor":
-        self._thread.start()
-        return self
-
-    def close(self) -> None:
-        self._stop.set()
-        self.sample()
-
-    def _run(self) -> None:
-        while not self._stop.wait(self.interval):
-            self.sample()
-
-    def sample(self) -> float:
-        gb = current_rss_gb()
-        if gb == gb:  # not NaN
-            self.last_gb = gb
-            self.peak_gb = max(self.peak_gb, gb)
-        return self.last_gb
-
-    def reset_peak(self) -> float:
-        """Forget the old peak; returns the current RSS (the new baseline)."""
-        gb = self.sample()
-        self.peak_gb = gb
-        return gb
-
-
 def resolve_rss_limit(max_rss_gb: float) -> float:
-    """CLI/YAML value -> absolute limit in GiB (0 = disabled)."""
+    """CLI/YAML value -> absolute per-worker limit in GiB (0 = disabled)."""
     if max_rss_gb < 0:
         return 0.0
     if max_rss_gb > 0:
@@ -244,8 +217,172 @@ def resolve_rss_limit(max_rss_gb: float) -> float:
     return AUTO_RSS_FRACTION * total if total == total else 0.0
 
 
+def release_memory() -> None:
+    """Collect garbage and hand freed heap pages back to the OS (glibc only)."""
+    gc.collect()
+    try:
+        import ctypes
+
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
 # ---------------------------------------------------------------------------
-# Corpus
+# Worker processes: isolation + memory watchdog
+# ---------------------------------------------------------------------------
+
+
+class MemoryLimitExceeded(RuntimeError):
+    def __init__(self, stage: str, rss_gb: float, limit_gb: float, low_available: bool) -> None:
+        why = ("machine free memory fell below %.2f GB" % MIN_AVAILABLE_GB if low_available
+               else "RSS exceeded the %.1f GB limit" % limit_gb)
+        super().__init__(f"{stage} worker stopped ({why}; RSS was {rss_gb:.2f} GB)")
+        self.stage, self.rss_gb, self.limit_gb = stage, rss_gb, limit_gb
+
+
+def _pump(stream: Any, sink: Any) -> None:
+    for line in iter(stream.readline, ""):
+        sink.write(line)
+        sink.flush()
+
+
+def run_worker(
+    stage: str, job: dict[str, Any], work_dir: Path, *, rss_limit_gb: float,
+    env: dict[str, str] | None = None, on_tick: Callable[[float], None] | None = None,
+    poll: float = 0.25,
+) -> dict[str, Any]:
+    """Run ``<this script> <stage> --job <json>`` as a fresh process.
+
+    The child's output is forwarded live.  Its RSS is sampled every ``poll``
+    seconds; if it crosses ``rss_limit_gb`` (or the machine runs out of free
+    RAM) it is killed and ``MemoryLimitExceeded`` is raised, so the notebook
+    kernel and the orchestrator survive.  Returns the child's result JSON.
+    """
+    if SCRIPT_PATH is None:
+        raise RuntimeError("Save this script to a file and run it with `python`/`!python`; "
+                           "workers are launched as separate processes.")
+    work_dir.mkdir(parents=True, exist_ok=True)
+    job_path, result_path = work_dir / f"{stage}.job.json", work_dir / f"{stage}.result.json"
+    result_path.unlink(missing_ok=True)
+    job_path.write_text(json.dumps(dict(job, result_path=str(result_path))), encoding="utf-8")
+    child_env = {**os.environ, "PYTHONUNBUFFERED": "1", **(env or {})}
+    proc = subprocess.Popen(
+        [sys.executable, str(SCRIPT_PATH), stage, "--job", str(job_path)],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
+        encoding="utf-8", errors="replace", env=child_env,
+    )
+    pump = threading.Thread(target=_pump, args=(proc.stdout, sys.stdout), daemon=True)
+    pump.start()
+    peak, tripped, low_avail = 0.0, None, False
+    try:
+        while proc.poll() is None:
+            time.sleep(poll)
+            rss = current_rss_gb(proc.pid)
+            if rss == rss:
+                peak = max(peak, rss)
+                if rss_limit_gb > 0 and rss > rss_limit_gb:
+                    tripped = rss
+            avail = available_ram_gb()
+            if tripped is None and avail is not None and avail < MIN_AVAILABLE_GB:
+                tripped, low_avail = (rss if rss == rss else 0.0), True
+            if tripped is not None:
+                proc.kill()
+                break
+            if on_tick is not None:
+                on_tick(rss)
+    except BaseException:
+        proc.kill()
+        proc.wait()
+        raise
+    proc.wait()
+    pump.join(timeout=5)
+    if tripped is not None:
+        raise MemoryLimitExceeded(stage, tripped, rss_limit_gb, low_avail)
+    if proc.returncode != 0:
+        hint = " (killed by the OS: out of memory?)" if proc.returncode in (-9, 137) else ""
+        raise RuntimeError(f"{stage} worker failed with exit code {proc.returncode}{hint}")
+    result = json.loads(result_path.read_text(encoding="utf-8"))
+    result["parent_peak_rss_gb"] = peak
+    return result
+
+
+# ---------------------------------------------------------------------------
+# On-disk corpus
+# ---------------------------------------------------------------------------
+
+
+def iter_docs_file(path: Path, block: int = 1 << 22) -> Iterator[str]:
+    """Yield documents from a ``\\0``-separated UTF-8 file without loading it.
+
+    NUL never occurs inside a UTF-8 multi-byte sequence, so splitting raw bytes
+    at the delimiter is always safe."""
+    buf = b""
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(block)
+            if not chunk:
+                break
+            buf += chunk
+            *docs, buf = buf.split(DOC_SEP)
+            for d in docs:
+                if d:
+                    yield d.decode("utf-8")
+    if buf:
+        yield buf.decode("utf-8")
+
+
+def iter_corpus(corpus_dir: Path, manifest: dict[str, Any], budget_chars: int | None) -> Iterator[str]:
+    """Stream the corpus from disk.  With a budget, take the FIRST fraction of every
+    source part, so any budget is a stratified (representative) subset."""
+    total = max(int(manifest["total_chars"]), 1)
+    frac = 1.0 if budget_chars is None or budget_chars >= total else budget_chars / total
+    for part in manifest["parts"]:
+        limit, read = part["chars"] * frac, 0
+        if limit <= 0:
+            continue
+        for doc in iter_docs_file(corpus_dir / part["file"]):
+            yield doc
+            read += len(doc)
+            if read >= limit:
+                break
+
+
+def load_manifest(corpus_dir: Path) -> dict[str, Any] | None:
+    path = corpus_dir / "manifest.json"
+    try:
+        m = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if m.get("format") != FORMAT_VERSION:
+        return None
+    for part in m.get("parts", []):
+        if not (corpus_dir / part["file"]).exists():
+            return None
+    return m
+
+
+def compute_corpus_key(args: argparse.Namespace) -> str:
+    """Hash of everything that determines the corpus content (for safe reuse)."""
+    parts: dict[str, Any] = {
+        "format": FORMAT_VERSION, "max_chars": args.max_chars, "max_doc_chars": args.max_doc_chars,
+        "max_word_chars": args.max_word_chars, "max_compress_ratio": args.max_compress_ratio,
+        "dedup": not args.no_dedup, "chat_fraction": args.chat_fraction,
+        "eval_every": args.eval_every, "eval_cap_chars": args.eval_cap_chars,
+        "decontaminate": not args.no_decontaminate, "seed": args.seed,
+    }
+    if args.corpus:
+        files: list[Path] = []
+        for p in map(Path, args.corpus):
+            files.extend(sorted(p.rglob(args.glob)) if p.is_dir() else [p])
+        parts["local"] = [(str(f), f.stat().st_size, f.stat().st_mtime_ns) for f in files if f.is_file()]
+    else:
+        parts["thesis_sha256"] = sha256_file(Path(args.thesis_module))
+    return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Corpus sources and document cleaning (collect worker)
 # ---------------------------------------------------------------------------
 
 
@@ -269,51 +406,41 @@ def load_thesis_module(path: str | Path):
 
 def _render_chat(thesis: Any, messages: Sequence[dict]) -> str:
     template = thesis.ChatTemplate()
-    prefix = {
-        "system": template.system_prefix,
-        "user": template.user_prefix,
-        "assistant": template.assistant_prefix,
-    }
-    parts = [
-        prefix[m["role"]] + str(m["content"])
-        for m in messages
-        if m.get("role") in prefix and str(m.get("content", "")).strip()
-    ]
+    prefix = {"system": template.system_prefix, "user": template.user_prefix,
+              "assistant": template.assistant_prefix}
+    parts = [prefix[m["role"]] + str(m["content"]) for m in messages
+             if m.get("role") in prefix and str(m.get("content", "")).strip()]
     return template.turn_sep.join(parts)
 
 
-def thesis_sources(thesis: Any, args: argparse.Namespace) -> list[Source]:
+def thesis_sources(thesis: Any, args: Any) -> list[Source]:
     """Thesis pretraining + SFT mixtures, train split, holdout excluded."""
     blocklist = None
+    data_cfg = thesis.DataConfig()
     if not args.no_decontaminate and hasattr(thesis, "build_benchmark_ngram_blocklist"):
-        data_cfg = thesis.DataConfig()
         blocklist = thesis.build_benchmark_ngram_blocklist(
-            data_cfg.decontaminate_benchmarks, data_cfg.decontaminate_ngram
-        )
-    permille = thesis.DataConfig().holdout_permille
+            data_cfg.decontaminate_benchmarks, data_cfg.decontaminate_ngram)
+    permille = data_cfg.holdout_permille
     params = inspect.signature(thesis._filtered_source).parameters
 
     def opener(spec: Any, chat: bool) -> Callable[[], Iterator[str]]:
         def make() -> Iterator[str]:
             kwargs: dict[str, Any] = dict(
                 spec=spec, split="train", revision=None, shard_id=0, num_shards=1,
-                seed=args.seed, holdout=False, holdout_permille=permille,
-            )
+                seed=args.seed, holdout=False, holdout_permille=permille)
             if "decontam_blocklist" in params:
                 kwargs["decontam_blocklist"] = blocklist
-                kwargs["decontam_ngram"] = thesis.DataConfig().decontaminate_ngram
+                kwargs["decontam_ngram"] = data_cfg.decontaminate_ngram
             for item in thesis._filtered_source(**kwargs):
                 text = _render_chat(thesis, item) if chat else str(item)
                 if text.strip():
                     yield text
         return make
 
-    sources: list[Source] = []
     cf = args.chat_fraction
-    for spec in thesis.PRETRAIN_SPECS:
-        sources.append(Source(f"pretrain/{spec.name}", spec.weight * (1 - cf), opener(spec, False)))
-    for spec in thesis.SFT_SPECS:
-        sources.append(Source(f"chat/{spec.name}", spec.weight * cf, opener(spec, True)))
+    sources = [Source(f"pretrain/{s.name}", s.weight * (1 - cf), opener(s, False))
+               for s in thesis.PRETRAIN_SPECS]
+    sources += [Source(f"chat/{s.name}", s.weight * cf, opener(s, True)) for s in thesis.SFT_SPECS]
     return sources
 
 
@@ -338,90 +465,158 @@ def directory_sources(paths: Sequence[str], glob: str) -> list[Source]:
     return [Source("local-files", 1.0, make)]
 
 
-def sample_corpus(
-    sources: list[Source], max_chars: int, max_doc_chars: int, seed: int,
-    scrub: Sequence[str], eval_every: int, eval_cap_chars: int,
-    stats: dict[str, Any], eval_docs: list[str],
-    on_progress: Callable[[int, int, int], None] | None = None,
-    max_word_chars: int = 0,
-) -> Iterator[str]:
-    """Weighted document stream; every ``eval_every``-th doc is held out for
-    the report instead of training.  Marker strings are scrubbed because the
-    BPE trainer does not extract added tokens from raw text and would learn
-    merges over the literal characters of ``<think>``.
+class DocCleaner:
+    """Per-document cleaning that shrinks the BPE word table without hurting merges.
 
-    ``max_word_chars > 0`` removes unbroken non-whitespace runs longer than
-    that (base64, hashes, separator lines): they never become useful tokens but
-    each one adds a never-repeating entry to the trainer's word table.
+    * scrub the think-marker strings (the trainer does not extract added tokens
+      from raw text and would learn merges over the literal characters);
+    * truncate to ``max_doc_chars``;
+    * replace unbroken non-space runs longer than ``max_word_chars`` (base64,
+      hashes, separator lines): each is a never-repeating word;
+    * drop high-entropy documents: zlib(level 1) ratio above ``max_compress_ratio``
+      (prose ~0.45-0.6, code ~0.3, base64 ~0.76);
+    * drop exact duplicates (64-bit content hash).
+    Returns ``(utf-8 bytes, n_chars)`` or None.  Lone surrogates are replaced so
+    the Rust trainer never sees invalid UTF-8.
+    """
 
-    ``on_progress(train_chars, eval_chars, docs_seen)`` is called at most every
-    30 seconds while the corpus is consumed; it feeds the optional W&B logger
-    and does not affect the stream."""
-    rng = random.Random(seed)
-    iters = [s.make() for s in sources]
-    weights = [max(s.weight, 0.0) for s in sources]
-    chars = defaultdict(int)
-    docs = defaultdict(int)
-    total = 0
-    n_seen = 0
-    eval_chars = 0
-    long_runs_removed = 0
-    long_chars_removed = 0
-    long_run = re.compile(r"\S{%d,}" % (max_word_chars + 1)) if max_word_chars > 0 else None
-    last_log = time.time()
-    try:
-        while total < max_chars:
-            if not any(w > 0 for w in weights):
-                raise RuntimeError("All corpus sources are exhausted or empty")
-            i = rng.choices(range(len(sources)), weights=weights, k=1)[0]
-            try:
-                text = next(iters[i])
-            except StopIteration:
-                if docs[sources[i].name] == 0:
-                    LOGGER.warning("source %s produced nothing; dropping it", sources[i].name)
-                    weights[i] = 0.0
-                else:
-                    iters[i] = sources[i].make()  # restart a finite source
-                continue
-            for marker in scrub:
-                text = text.replace(marker, "\n")
-            text = text.replace("\x00", "")[:max_doc_chars]
-            if long_run is not None:
-                before = len(text)
-                text, n_removed = long_run.subn(" ", text)
-                if n_removed:
-                    long_runs_removed += n_removed
-                    long_chars_removed += before - len(text)
-            if not text.strip():
-                continue
-            n_seen += 1
-            if eval_every and n_seen % eval_every == 0 and eval_chars < eval_cap_chars:
-                eval_docs.append(text)
-                eval_chars += len(text)
-                continue
-            chars[sources[i].name] += len(text)
-            docs[sources[i].name] += 1
-            total += len(text)
-            if time.time() - last_log > 30:
-                LOGGER.info("corpus: %.1fM / %.1fM chars | rss %.2f GB",
-                            total / 1e6, max_chars / 1e6, current_rss_gb())
-                if on_progress is not None:
-                    on_progress(total, eval_chars, n_seen)
-                last_log = time.time()
-            yield text
-    finally:
-        stats["chars_by_source"] = dict(chars)
-        stats["docs_by_source"] = dict(docs)
-        stats["train_chars"] = total
-        stats["eval_docs"] = len(eval_docs)
-        stats["eval_chars"] = eval_chars
-        stats["long_runs_removed"] = long_runs_removed
-        stats["long_run_chars_removed"] = long_chars_removed
-        stats["rss_gb_at_corpus_end"] = current_rss_gb()
+    def __init__(self, scrub: Sequence[str], max_doc_chars: int, max_word_chars: int,
+                 max_compress_ratio: float, dedup: bool) -> None:
+        self.scrub, self.max_doc_chars = tuple(scrub), max_doc_chars
+        self.max_ratio, self.dedup = max_compress_ratio, dedup
+        self.long_run = re.compile(r"\S{%d,}" % (max_word_chars + 1)) if max_word_chars > 0 else None
+        self.seen: set[int] = set()
+        self.counts = {"docs_in": 0, "kept": 0, "empty": 0, "high_entropy": 0, "duplicate": 0,
+                       "long_runs_removed": 0, "long_run_chars_removed": 0}
+
+    def __call__(self, text: str) -> tuple[bytes, int] | None:
+        c = self.counts
+        c["docs_in"] += 1
+        for marker in self.scrub:
+            text = text.replace(marker, "\n")
+        text = text.replace("\x00", "")
+        if len(text) > self.max_doc_chars:
+            text = text[: self.max_doc_chars]
+        if self.long_run is not None:
+            before = len(text)
+            text, n = self.long_run.subn(" ", text)
+            if n:
+                c["long_runs_removed"] += n
+                c["long_run_chars_removed"] += before - len(text)
+        if not text.strip():
+            c["empty"] += 1
+            return None
+        raw = text.encode("utf-8", "replace")
+        if self.max_ratio > 0 and len(raw) >= ENTROPY_CHECK_MIN_BYTES:
+            if len(zlib.compress(raw, 1)) > self.max_ratio * len(raw):
+                c["high_entropy"] += 1
+                return None
+        if self.dedup:
+            h = int.from_bytes(hashlib.blake2b(raw, digest_size=8).digest(), "big")
+            if h in self.seen:
+                c["duplicate"] += 1
+                return None
+            self.seen.add(h)
+        c["kept"] += 1
+        return raw, len(text)
+
+
+def _write_json_atomic(path: Path, obj: Any) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(obj, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def run_collect(job: dict[str, Any]) -> None:
+    """Collect worker: one source at a time -> ``corpus_dir/part-*.txt`` + eval.txt + manifest.
+
+    Quotas are exact character budgets proportional to source weight.  Sources run in
+    ascending-weight order, so the big streaming sources come last and absorb the
+    shortfall of any source that fails or runs dry.  Every ``eval_every``-th cleaned
+    document of each source is held out for the report instead of training.
+    """
+    a = SimpleNamespace(**job["args"])
+    corpus_dir = Path(job["corpus_dir"])
+    corpus_dir.mkdir(parents=True, exist_ok=True)
+    progress_path = Path(job["progress_path"])
+    thesis = load_thesis_module(a.thesis_module) if a.thesis_module else None
+    think_start = getattr(thesis, "THINK_START", DEFAULT_THINK_START)
+    think_end = getattr(thesis, "THINK_END", DEFAULT_THINK_END)
+    sources = directory_sources(a.corpus, a.glob) if a.corpus else thesis_sources(thesis, a)
+    sources = sorted((s for s in sources if s.weight > 0), key=lambda s: s.weight)
+    if not sources:
+        raise RuntimeError("no corpus source has positive weight")
+    total_w = sum(s.weight for s in sources)
+    cleaner = DocCleaner((think_start, think_end), a.max_doc_chars, a.max_word_chars,
+                         a.max_compress_ratio, not a.no_dedup)
+    parts: list[dict[str, Any]] = []
+    carry, eval_chars, eval_docs, total_chars, last_prog = 0, 0, 0, 0, 0.0
+    with open(corpus_dir / "eval.txt", "wb") as eval_fh:
+        for idx, src in enumerate(sources):
+            quota = int(a.max_chars * src.weight / total_w) + carry
+            eval_quota = int(a.eval_cap_chars * src.weight / total_w)
+            got = docs = seen = src_eval = 0
+            error, t0 = None, time.time()
+            part_file = f"part-{idx:03d}.txt"
+            LOGGER.info("source %d/%d %-28s quota %.1fM chars", idx + 1, len(sources), src.name, quota / 1e6)
+            it = src.make()
+            with open(corpus_dir / part_file, "wb") as fh:
+                try:
+                    for text in it:
+                        cleaned = cleaner(str(text))
+                        if cleaned is None:
+                            continue
+                        raw, n = cleaned
+                        seen += 1
+                        if a.eval_every and seen % a.eval_every == 0 and src_eval < eval_quota:
+                            eval_fh.write(raw + DOC_SEP)
+                            src_eval += n
+                            eval_docs += 1
+                            continue
+                        fh.write(raw + DOC_SEP)
+                        got += n
+                        docs += 1
+                        if time.time() - last_prog > 10:
+                            _write_json_atomic(progress_path, {
+                                "train_chars": total_chars + got, "source": src.name,
+                                "source_idx": idx, "n_sources": len(sources)})
+                            last_prog = time.time()
+                        if got >= quota:
+                            break
+                except Exception as exc:  # a dead source must not waste a long run
+                    error = f"{type(exc).__name__}: {exc}"
+                    LOGGER.error("source %s failed after %.1fM chars: %s", src.name, got / 1e6, error)
+                finally:
+                    close = getattr(it, "close", None)
+                    if close is not None:
+                        close()
+                    del it
+            eval_chars += src_eval
+            total_chars += got
+            carry = max(quota - got, 0)
+            if carry:
+                LOGGER.warning("source %s short by %.1fM chars (%s); handing shortfall to the next source",
+                               src.name, carry / 1e6, error or "exhausted")
+            parts.append({"name": src.name, "file": part_file, "chars": got, "docs": docs,
+                          "quota": quota, "short": carry > 0, "error": error,
+                          "seconds": round(time.time() - t0, 1)})
+            release_memory()
+    if carry:
+        LOGGER.warning("final shortfall of %.1fM chars could not be redistributed", carry / 1e6)
+    manifest = {
+        "format": FORMAT_VERSION, "key": job["key"], "think_start": think_start, "think_end": think_end,
+        "parts": parts, "total_chars": total_chars, "total_docs": sum(p["docs"] for p in parts),
+        "eval_file": "eval.txt", "eval_chars": eval_chars, "eval_docs": eval_docs,
+        "requested_chars": a.max_chars, "cleaning": cleaner.counts,
+    }
+    _write_json_atomic(corpus_dir / "manifest.json", manifest)
+    _write_json_atomic(Path(job["result_path"]), {"total_chars": total_chars, "peak_rss_gb": peak_rss_gb()})
+    LOGGER.info("collected %.1fM chars in %d docs (+%.1fM eval chars) | cleaning %s | peak rss %.2f GB",
+                total_chars / 1e6, manifest["total_docs"], eval_chars / 1e6, cleaner.counts, peak_rss_gb())
 
 
 # ---------------------------------------------------------------------------
-# Tokenizer construction
+# Tokenizer construction (fit worker)
 # ---------------------------------------------------------------------------
 
 
@@ -442,87 +637,95 @@ def build_tokenizer(split_digits: bool, nfc: bool) -> Tokenizer:
 def train_tokenizer(
     corpus: Iterator[str], vocab_size: int, think_start: str, think_end: str,
     reserved: int, split_digits: bool, nfc: bool, min_frequency: int,
+    max_token_length: int = 0,
 ) -> Tokenizer:
-    n_post_added = 2 + reserved  # think markers + reserved slots
-    bpe_size = vocab_size - n_post_added
+    bpe_size = vocab_size - (2 + reserved)  # think markers + reserved slots are added afterwards
     if bpe_size <= 256 + 1:
         raise ValueError("vocab_size is too small for a byte-level alphabet")
     tok = build_tokenizer(split_digits, nfc)
-    trainer = trainers.BpeTrainer(
-        vocab_size=bpe_size,
-        min_frequency=min_frequency,
+    kwargs: dict[str, Any] = dict(
+        vocab_size=bpe_size, min_frequency=min_frequency,
         special_tokens=[EOS_TOKEN],  # id 0
-        initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
-        show_progress=False,
-    )
+        initial_alphabet=pre_tokenizers.ByteLevel.alphabet(), show_progress=False)
+    if max_token_length > 0:
+        kwargs["max_token_length"] = max_token_length
+    try:
+        trainer = trainers.BpeTrainer(**kwargs)
+    except TypeError:
+        LOGGER.warning("installed `tokenizers` has no max_token_length; ignoring it")
+        kwargs.pop("max_token_length", None)
+        trainer = trainers.BpeTrainer(**kwargs)
     tok.train_from_iterator(corpus, trainer=trainer)
     # Non-special added tokens: atomic in encode(), kept by decode().
-    tok.add_tokens([
-        AddedToken(think_start, special=False, normalized=False),
-        AddedToken(think_end, special=False, normalized=False),
-    ])
+    tok.add_tokens([AddedToken(think_start, special=False, normalized=False),
+                    AddedToken(think_end, special=False, normalized=False)])
     if reserved:
-        tok.add_special_tokens([
-            AddedToken(f"<|reserved_{i}|>", special=True, normalized=False)
-            for i in range(reserved)
-        ])
+        tok.add_special_tokens([AddedToken(f"<|reserved_{i}|>", special=True, normalized=False)
+                                for i in range(reserved)])
     return tok
 
 
-def fit_corpus_to_memory(
-    docs: list[str], limit_gb: float, monitor: RssMonitor,
-    train_fn: Callable[[Iterator[str]], Any],
-) -> tuple[list[str], dict[str, Any]]:
-    """Shorten ``docs`` so the trainer's peak RSS is projected to stay under
-    ``limit_gb``.  ``docs`` is in random-mixture order, so any prefix is
-    representative.  Returns (docs_to_use, info)."""
-    total = sum(len(d) for d in docs)
-    info: dict[str, Any] = {"requested_chars": total, "used_chars": total,
-                            "calibrated": False, "trimmed": False}
-    if limit_gb <= 0 or total <= MIN_CALIBRATION_TOTAL:
-        return docs, info
-    cal_docs: list[str] = []
-    cal_chars = 0
-    for doc in docs:
-        cal_docs.append(doc)
-        cal_chars += len(doc)
-        if cal_chars >= CALIBRATION_CHARS:
-            break
-    baseline = monitor.reset_peak()
+def run_fit(job: dict[str, Any]) -> None:
+    """Fit worker: train on a (stratified prefix of the) on-disk corpus and save.
+
+    A fresh process per run => the measured peak is this run's alone, and all
+    trainer memory goes back to the OS on exit.  No datasets/torch are imported."""
+    a = SimpleNamespace(**job["args"])
+    release_memory()
+    baseline = current_rss_gb()
+    corpus_dir = Path(job["corpus_dir"])
+    manifest = json.loads((corpus_dir / "manifest.json").read_text(encoding="utf-8"))
+    seen = {"chars": 0, "docs": 0}
+
+    def stream() -> Iterator[str]:
+        for doc in iter_corpus(corpus_dir, manifest, job.get("budget_chars")):
+            seen["chars"] += len(doc)
+            seen["docs"] += 1
+            yield doc
+
     t0 = time.time()
-    train_fn(iter(cal_docs))
-    time.sleep(2 * monitor.interval)
-    monitor.sample()
-    peak = monitor.peak_gb
-    per_char = max(peak - baseline, 0.0) / max(cal_chars, 1)  # GiB per character
-    allowed = limit_gb - baseline
-    projected = per_char * total
-    info.update(calibrated=True, calibration_chars=cal_chars, baseline_gb=baseline,
-                calibration_peak_gb=peak, bytes_per_char=per_char * 2**30,
-                projected_extra_gb=projected, projected_peak_gb=baseline + projected,
-                limit_gb=limit_gb, calibration_seconds=time.time() - t0)
-    LOGGER.info("memory calibration: %.1fM chars -> +%.2f GB (%.0f bytes/char); projected "
-                "peak for %.1fM chars = %.1f GB (limit %.1f GB)",
-                cal_chars / 1e6, peak - baseline, per_char * 2**30, total / 1e6,
-                baseline + projected, limit_gb)
-    if projected <= allowed:
-        return docs, info
-    if allowed <= 0 or per_char <= 0:
-        raise SystemExit("Memory limit is below the baseline footprint; raise --max-rss-gb "
-                         "or use a machine with more RAM")
-    fit_chars = max(int(allowed / per_char), CALIBRATION_CHARS)
-    kept: list[str] = []
-    n = 0
-    for doc in docs:
-        if n >= fit_chars:
-            break
-        kept.append(doc)
-        n += len(doc)
-    info.update(trimmed=True, used_chars=n)
-    LOGGER.warning("corpus trimmed from %.1fM to %.1fM chars to stay under %.1f GB RAM "
-                   "(this corpus has many distinct words: lower --max-chars or raise "
-                   "--max-rss-gb on a larger machine to use more)", total / 1e6, n / 1e6, limit_gb)
-    return kept, info
+    tok = train_tokenizer(
+        stream(), a.vocab_size, manifest["think_start"], manifest["think_end"], a.reserved,
+        split_digits=not a.no_split_digits, nfc=a.nfc, min_frequency=a.min_frequency,
+        max_token_length=a.max_token_length)
+    elapsed = time.time() - t0
+    out = Path(job["out"])
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(out.name + ".tmp")
+    tok.save(str(tmp))
+    os.replace(tmp, out)
+    _write_json_atomic(Path(job["result_path"]), {
+        "chars": seen["chars"], "docs": seen["docs"], "seconds": elapsed,
+        "baseline_gb": baseline, "peak_rss_gb": peak_rss_gb()})
+    LOGGER.info("fit: %.1fM chars, %d docs in %.0fs | baseline %.2f GB, peak %.2f GB",
+                seen["chars"] / 1e6, seen["docs"], elapsed, baseline, peak_rss_gb())
+
+
+# ---------------------------------------------------------------------------
+# Memory planning (pure functions)
+# ---------------------------------------------------------------------------
+
+
+def fit_memory_model(points: Sequence[tuple[float, float]]) -> tuple[float, float]:
+    """Fit extra_rss_gb = a * chars**b from the two largest (chars, extra_gb) points.
+
+    Distinct words (hence trainer memory) grow sub-linearly in corpus size
+    (Heaps' law), so b < 1 is expected; b is clamped to [0.5, 1] and falls back
+    to the conservative linear b = 1 when the measurement is too small/noisy."""
+    (n1, m1), (n2, m2) = points[-2], points[-1]
+    if m2 <= 0:
+        raise ValueError("calibration measured no memory growth")
+    b = 1.0
+    if n2 > n1 > 0 and m1 > 0.02 and m2 > m1:
+        b = min(max(math.log(m2 / m1) / math.log(n2 / n1), 0.5), 1.0)
+    return m2 / n2 ** b, b
+
+
+def max_chars_within(a: float, b: float, allowed_gb: float) -> int:
+    """Largest corpus (chars) whose projected extra RSS stays within ``allowed_gb``."""
+    if allowed_gb <= 0:
+        return 0
+    return int((allowed_gb / a) ** (1.0 / b))
 
 
 # ---------------------------------------------------------------------------
@@ -556,8 +759,7 @@ def verify(tok: Tokenizer, vocab_size: int, think_start: str, think_end: str,
         ids = tok.encode(marker, add_special_tokens=False).ids
         if len(ids) != 1:
             bad.append(f"{marker!r} encodes to {len(ids)} ids, expected 1")
-        kept = tok.decode(ids, skip_special_tokens=True)
-        if kept != marker:
+        if tok.decode(ids, skip_special_tokens=True) != marker:
             bad.append(f"{marker!r} is stripped by skip_special_tokens decoding")
     if tok.decode([0], skip_special_tokens=True) != "":
         bad.append("EOS should be dropped by skip_special_tokens decoding")
@@ -603,22 +805,18 @@ def report(tok: Tokenizer, eval_docs: Sequence[str], dims: Sequence[int],
     print("embedding parameters V*d (tied embeddings):")
     for d in dims:
         print(f"  d_model={d:<5d} {V * d / 1e6:6.2f}M")
-    sample = (
-        f"{think_start}\nNatalia sold 48/2 = 24 clips in May. 48 + 24 = 72.\n{think_end}\n"
-        "The final answer is \\boxed{72}"
-    )
+    sample = (f"{think_start}\nNatalia sold 48/2 = 24 clips in May. 48 + 24 = 72.\n{think_end}\n"
+              "The final answer is \\boxed{72}")
     print("\nsample tokenization:")
     print("  " + " | ".join(tok.encode(sample, add_special_tokens=False).tokens))
     hstats = heldout_stats(tok, eval_docs)
     if hstats:
-        print(f"\nheld-out text ({int(hstats['heldout/docs'])} docs, "
-              f"{hstats['heldout/mb']:.1f} MB):")
+        print(f"\nheld-out text ({int(hstats['heldout/docs'])} docs, {hstats['heldout/mb']:.1f} MB):")
         print(f"  bytes/token      : {hstats['heldout/bytes_per_token']:.3f}")
         print(f"  tokens/word      : {hstats['heldout/tokens_per_word']:.3f}")
         print(f"  vocab used       : {hstats['heldout/vocab_used']:.1%}  "
               "(low => vocab larger than the data supports)")
-    vocab = tok.get_vocab()
-    longest = sorted(vocab, key=len, reverse=True)[:12]
+    longest = sorted(tok.get_vocab(), key=len, reverse=True)[:12]
     print("\nlongest vocabulary entries (sanity check for junk merges):")
     print("  " + " | ".join(repr(t) for t in longest))
 
@@ -632,18 +830,14 @@ def sha256_file(path: Path) -> str:
 
 
 class WandbLogger:
-    """Optional, non-fatal Weights & Biases logging for tokenizer training.
+    """Optional, non-fatal Weights & Biases logging (orchestrator process only).
 
-    Standard ``logging`` always runs.  W&B is initialized only when
-    ``--wandb`` is passed.  A missing package, bad token, or network error
-    disables W&B with a warning so tokenizer training still completes.
-    """
+    Standard ``logging`` always runs.  A missing package, bad token or network
+    error disables W&B with a warning so tokenizer training still completes."""
 
-    def __init__(
-        self, *, run_name: str | None, project: str, entity: str | None,
-        token: str | None, mode: str, tags: Sequence[str] | None,
-        config: dict[str, Any],
-    ) -> None:
+    def __init__(self, *, run_name: str | None, project: str, entity: str | None,
+                 token: str | None, mode: str, tags: Sequence[str] | None,
+                 config: dict[str, Any]) -> None:
         self.run: Any | None = None
         if mode == "disabled":
             return
@@ -655,14 +849,8 @@ class WandbLogger:
         try:
             if token and mode != "offline":
                 wandb.login(key=token, relogin=True)
-            self.run = wandb.init(
-                project=project,
-                name=run_name or None,
-                entity=entity or None,
-                mode=mode,
-                tags=list(tags) if tags else None,
-                config=config,
-            )
+            self.run = wandb.init(project=project, name=run_name or None, entity=entity or None,
+                                  mode=mode, tags=list(tags) if tags else None, config=config)
         except Exception as exc:
             LOGGER.warning("W&B logging disabled: %s", exc)
             self.run = None
@@ -704,18 +892,28 @@ class WandbLogger:
 # Optional YAML config (train subcommand)
 # ---------------------------------------------------------------------------
 
-# Config key -> (argparse destination, value kind).  Keys are the long CLI
-# flag names with '-' replaced by '_'; negated flags use positive names.
+# Config key -> (argparse destination, value kind).  Keys are the long CLI flag
+# names with '-' replaced by '_'; negated flags use positive names.
 TOKENIZER_CONFIG_FIELDS: dict[str, tuple[str, str]] = {
     "out": ("out", "str"),
     "vocab_size": ("vocab_size", "int"),
     "thesis_module": ("thesis_module", "str_or_none"),
     "corpus": ("corpus", "str_list_or_none"),
     "glob": ("glob", "str"),
+    "work_dir": ("work_dir", "str"),
+    "keep_corpus": ("no_keep_corpus", "not_bool"),
+    "reuse_corpus": ("no_reuse_corpus", "not_bool"),
     "max_chars": ("max_chars", "int"),
     "max_doc_chars": ("max_doc_chars", "int"),
     "max_word_chars": ("max_word_chars", "int"),
+    "max_compress_ratio": ("max_compress_ratio", "float"),
+    "dedup": ("no_dedup", "not_bool"),
     "max_rss_gb": ("max_rss_gb", "float"),
+    "calibrate": ("no_calibrate", "not_bool"),
+    "calibration_chars": ("calibration_chars", "int_list"),
+    "max_retries": ("max_retries", "int"),
+    "threads": ("threads", "int"),
+    "max_token_length": ("max_token_length", "int"),
     "chat_fraction": ("chat_fraction", "float"),
     "min_frequency": ("min_frequency", "int"),
     "reserved": ("reserved", "int"),
@@ -738,9 +936,7 @@ _WANDB_MODES = ("online", "offline", "disabled")
 
 def _coerce_config_value(path: Path, key: str, value: Any, kind: str) -> Any:
     def fail(expected: str) -> Any:
-        raise ValueError(
-            f"{path}: {key!r} must be {expected}, got {type(value).__name__} ({value!r})"
-        )
+        raise ValueError(f"{path}: {key!r} must be {expected}, got {type(value).__name__} ({value!r})")
 
     if kind in {"bool", "not_bool"}:
         if not isinstance(value, bool):
@@ -783,17 +979,15 @@ def _coerce_config_value(path: Path, key: str, value: Any, kind: str) -> Any:
 
 
 def load_tokenizer_config(path: str | Path) -> dict[str, Any]:
-    """Load an optional YAML config for ``train`` as argparse defaults.
-
-    CLI flags parsed afterwards override these values.  Unknown keys and wrong
-    types raise ``ValueError``; secrets are rejected.
-    """
+    """Load an optional YAML config for ``train`` as argparse defaults (CLI flags
+    parsed afterwards override).  Unknown keys / wrong types raise ValueError;
+    secrets are rejected."""
     path = Path(path)
     if not path.exists():
         raise FileNotFoundError(f"Tokenizer config not found: {path}")
     try:
         import yaml
-    except ImportError as exc:  # pragma: no cover - depends on environment
+    except ImportError as exc:  # pragma: no cover
         raise RuntimeError("PyYAML is required for --config: pip install pyyaml") from exc
     raw = yaml.safe_load(path.read_text(encoding="utf-8"))
     if raw is None:
@@ -807,16 +1001,12 @@ def load_tokenizer_config(path: str | Path) -> dict[str, Any]:
             raise ValueError(f"{path}: keys must be strings, got {raw_key!r}")
         key = raw_key.strip().replace("-", "_")
         if key == "wandb_token":
-            raise ValueError(
-                f"{path}: do not store wandb_token in YAML; use WANDB_API_KEY "
-                "in the environment or pass --wandb-token on the CLI"
-            )
+            raise ValueError(f"{path}: do not store wandb_token in YAML; use WANDB_API_KEY in the "
+                             "environment or pass --wandb-token on the CLI")
         spec = TOKENIZER_CONFIG_FIELDS.get(key)
         if spec is None:
-            raise ValueError(
-                f"{path}: unknown key {raw_key!r}; allowed keys: "
-                + ", ".join(sorted(TOKENIZER_CONFIG_FIELDS))
-            )
+            raise ValueError(f"{path}: unknown key {raw_key!r}; allowed keys: "
+                             + ", ".join(sorted(TOKENIZER_CONFIG_FIELDS)))
         dest, kind = spec
         if dest in seen_dests:
             raise ValueError(f"{path}: duplicate setting for {raw_key!r}")
@@ -833,147 +1023,203 @@ def load_tokenizer_config(path: str | Path) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def cmd_train(args: argparse.Namespace) -> int:
-    thesis = load_thesis_module(args.thesis_module) if args.thesis_module else None
-    think_start = getattr(thesis, "THINK_START", DEFAULT_THINK_START)
-    think_end = getattr(thesis, "THINK_END", DEFAULT_THINK_END)
-    if args.vocab_size % 64:
-        LOGGER.warning("vocab_size %d is not a multiple of 64 (slower GPU matmuls)",
-                       args.vocab_size)
+def _collect_args(args: argparse.Namespace) -> dict[str, Any]:
+    keys = ("thesis_module", "corpus", "glob", "max_chars", "max_doc_chars", "max_word_chars",
+            "max_compress_ratio", "no_dedup", "no_decontaminate", "chat_fraction", "eval_every",
+            "eval_cap_chars", "seed")
+    return {k: getattr(args, k) for k in keys}
 
-    if args.corpus:
-        sources = directory_sources(args.corpus, args.glob)
-    elif thesis is not None:
-        sources = thesis_sources(thesis, args)
-    else:
+
+def _fit_args(args: argparse.Namespace) -> dict[str, Any]:
+    keys = ("vocab_size", "reserved", "no_split_digits", "nfc", "min_frequency", "max_token_length")
+    return {k: getattr(args, k) for k in keys}
+
+
+def _fit_env(args: argparse.Namespace) -> dict[str, str]:
+    env = {"MALLOC_ARENA_MAX": "2"}  # fewer glibc arenas => less fragmentation in the Rust trainer
+    if args.threads == 1:
+        env["TOKENIZERS_PARALLELISM"] = "false"
+    elif args.threads > 1:
+        env["RAYON_NUM_THREADS"] = str(args.threads)
+    return env
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def cmd_train(args: argparse.Namespace) -> int:
+    if not args.corpus and not args.thesis_module:
         raise SystemExit("Provide --thesis-module (real mixture) or --corpus (local text)")
+    if args.vocab_size % 64:
+        LOGGER.warning("vocab_size %d is not a multiple of 64 (slower GPU matmuls)", args.vocab_size)
+    work_dir = Path(args.work_dir)
+    if str(work_dir.resolve()).startswith("/dev/shm"):
+        LOGGER.warning("--work-dir is in /dev/shm (RAM); use a disk path to keep the corpus out of memory")
+    work_dir.mkdir(parents=True, exist_ok=True)
+    corpus_dir = work_dir / "corpus"
+    progress_path = work_dir / "progress.json"
 
     rss_limit = resolve_rss_limit(args.max_rss_gb)
     total_ram = total_ram_gb()
-    LOGGER.info("memory: total RAM %.1f GB | peak limit %s | rss now %.2f GB",
-                total_ram, f"{rss_limit:.1f} GB" if rss_limit > 0 else "disabled",
-                current_rss_gb())
-    monitor = RssMonitor().start()
+    LOGGER.info("memory: total RAM %.1f GB | per-worker limit %s | orchestrator rss %.2f GB",
+                total_ram, f"{rss_limit:.1f} GB" if rss_limit > 0 else "disabled", current_rss_gb())
 
     wb = None
     if args.wandb:
-        # Never put the API token in the W&B config or the local meta.json.
-        wb_config = {k: v for k, v in vars(args).items()
-                     if k not in {"fn", "wandb_token"}}
-        wb_config["sources"] = [{"name": s.name, "weight": s.weight} for s in sources]
-        wb_config["memory/total_ram_gb"] = total_ram
-        wb_config["memory/rss_limit_gb"] = rss_limit
-        wb = WandbLogger(
-            run_name=args.wandb_run_name, project=args.wandb_project,
-            entity=args.wandb_entity, token=args.wandb_token,
-            mode=args.wandb_mode, tags=args.wandb_tags, config=wb_config,
-        )
+        wb_config = {k: v for k, v in vars(args).items() if k not in {"fn", "wandb_token"}}  # never the token
+        wb_config.update({"memory/total_ram_gb": total_ram, "memory/rss_limit_gb": rss_limit})
+        wb = WandbLogger(run_name=args.wandb_run_name, project=args.wandb_project,
+                         entity=args.wandb_entity, token=args.wandb_token, mode=args.wandb_mode,
+                         tags=args.wandb_tags, config=wb_config)
+    last_tick = {"t": 0.0}
 
-    stats: dict[str, Any] = {}
-    eval_docs: list[str] = []
-
-    def on_progress(train_chars: int, eval_chars: int, docs_seen: int) -> None:
-        if wb is not None:
-            wb.log({
-                "corpus/train_chars": train_chars,
-                "corpus/train_megachars": train_chars / 1e6,
-                "corpus/eval_chars": eval_chars,
-                "corpus/docs_seen": docs_seen,
-                "mem/rss_gb": monitor.sample(),
-                "mem/peak_rss_gb": monitor.peak_gb,
-            })
+    def tick(rss: float) -> None:
+        if wb is None or time.time() - last_tick["t"] < 30:
+            return
+        last_tick["t"] = time.time()
+        prog = _read_json(progress_path)
+        wb.log({"mem/worker_rss_gb": rss,
+                "corpus/train_megachars": prog.get("train_chars", 0) / 1e6,
+                "corpus/source_idx": prog.get("source_idx", 0)})
 
     try:
-        # 1) Collect the filtered corpus in memory (cheap: ~1 byte per character).
-        docs = list(sample_corpus(
-            sources, args.max_chars, args.max_doc_chars, args.seed,
-            scrub=(think_start, think_end), eval_every=args.eval_every,
-            eval_cap_chars=args.eval_cap_chars, stats=stats, eval_docs=eval_docs,
-            on_progress=on_progress, max_word_chars=args.max_word_chars,
-        ))
-        # Drop the dataset streams (and their buffers) before the trainer's peak.
-        del sources
-        gc.collect()
-        LOGGER.info("collected %.1fM chars in %d docs | rss %.2f GB",
-                    stats["train_chars"] / 1e6, len(docs), monitor.sample())
-        if stats.get("long_runs_removed"):
-            LOGGER.info("removed %d unbroken runs longer than %d chars (%.1fM chars total)",
-                        stats["long_runs_removed"], args.max_word_chars,
-                        stats["long_run_chars_removed"] / 1e6)
+        # ---- stage 1: collect (isolated; thesis imports + HF streams die with the worker) ----
+        key = compute_corpus_key(args)
+        manifest = None if args.no_reuse_corpus else load_manifest(corpus_dir)
+        if manifest is not None and manifest.get("key") == key:
+            LOGGER.info("reusing collected corpus in %s (%.1fM chars)", corpus_dir, manifest["total_chars"] / 1e6)
+        else:
+            shutil.rmtree(corpus_dir, ignore_errors=True)
+            run_worker("_collect", {"args": _collect_args(args), "corpus_dir": str(corpus_dir),
+                                    "progress_path": str(progress_path), "key": key},
+                       work_dir, rss_limit_gb=rss_limit, env={"TOKENIZERS_PARALLELISM": "false"}, on_tick=tick)
+            manifest = load_manifest(corpus_dir)
+            if manifest is None:
+                raise SystemExit("collect worker did not produce a valid manifest")
+        total_chars = int(manifest["total_chars"])
+        if total_chars < 1_000:
+            raise SystemExit("collected corpus is empty; check the source errors above")
+        think_start, think_end = manifest["think_start"], manifest["think_end"]
+        eval_path = corpus_dir / manifest["eval_file"]
+        eval_docs = list(iter_docs_file(eval_path)) if eval_path.exists() else []
 
-        def train_fn(it: Iterator[str]) -> Tokenizer:
-            return train_tokenizer(
-                it, args.vocab_size, think_start, think_end, args.reserved,
-                split_digits=not args.no_split_digits, nfc=args.nfc,
-                min_frequency=args.min_frequency,
-            )
+        def fit_job(budget: int | None, out: Path) -> dict[str, Any]:
+            return {"args": _fit_args(args), "corpus_dir": str(corpus_dir), "budget_chars": budget,
+                    "out": str(out)}
 
-        # 2) Measure memory per character on a slice; trim the corpus if needed.
-        docs, mem_info = fit_corpus_to_memory(docs, rss_limit, monitor, train_fn)
-        gc.collect()
-        stats["memory_fit"] = mem_info
-        stats["train_chars"] = mem_info["used_chars"]
+        # ---- stage 2: calibrate memory on two slices, fit a*N^b, pick the corpus size ----
+        budget, plan = total_chars, {"calibrated": False, "trimmed": False}
+        cal_small, cal_large = sorted(args.calibration_chars)[0], sorted(args.calibration_chars)[-1]
+        min_budget = min(cal_small, total_chars // 4)  # below this the tokenizer would be too poor to keep
+        if rss_limit > 0 and not args.no_calibrate and total_chars > 2 * cal_large:
+            points = []
+            for n in sorted(set(args.calibration_chars)):
+                res = run_worker("_fit", fit_job(n, work_dir / f"calibration_{n}.json"), work_dir,
+                                 rss_limit_gb=rss_limit, env=_fit_env(args), on_tick=tick)
+                extra = max(res["peak_rss_gb"] - res["baseline_gb"], 0.0)
+                points.append((res["chars"], extra))
+                LOGGER.info("calibration: %.1fM chars -> +%.2f GB in %.0fs", res["chars"] / 1e6, extra, res["seconds"])
+            if len(points) < 2:
+                points = points * 2
+            a, b_fit = fit_memory_model(points)
+            # Steepen the curve beyond the last measured point (it still passes through it).
+            b = min(1.0, b_fit + EXPONENT_PAD)
+            a *= points[-1][0] ** (b_fit - b)
+            allowed = (rss_limit - res["baseline_gb"]) / RSS_SAFETY
+            n_allowed = max_chars_within(a, b, allowed)
+            plan.update(calibrated=True, points=points, a=a, b=b, b_fit=b_fit, allowed_gb=allowed,
+                        projected_full_gb=a * total_chars ** b, n_allowed=n_allowed)
+            LOGGER.info("memory model: extra_gb = %.3g * chars^%.2f (fitted b=%.2f + %.2f margin) -> full corpus "
+                        "%.1fM chars projects to +%.2f GB (allowed %.2f GB); corpus fits up to %.1fM chars",
+                        a, b, b_fit, b - b_fit, total_chars / 1e6, a * total_chars ** b, allowed, n_allowed / 1e6)
+            if n_allowed < total_chars:
+                budget = n_allowed
+                plan["trimmed"] = True
+                if budget < min_budget:
+                    raise SystemExit(f"only ~{budget / 1e6:.1f}M chars fit under {rss_limit:.1f} GB; "
+                                     "raise --max-rss-gb, use a bigger machine, or lower --vocab-size")
+                LOGGER.warning("corpus trimmed from %.1fM to %.1fM chars to stay under the RAM limit",
+                               total_chars / 1e6, budget / 1e6)
 
-        # 3) Final training run.
-        monitor.reset_peak()
-        t0 = time.time()
-        tok = train_fn(iter(docs))
-        elapsed = time.time() - t0
-        monitor.sample()
-        final_peak = monitor.peak_gb
-        del docs
-        LOGGER.info("trained in %.0fs on %.1fM chars | peak rss %.2f GB",
-                    elapsed, stats["train_chars"] / 1e6, final_peak)
-
-        failures = verify(tok, args.vocab_size, think_start, think_end, not args.no_split_digits)
+        # ---- stage 3: final fit; if the watchdog trips, retry on 60% of the corpus ----
         out = Path(args.out)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        tok.save(str(out))
+        attempts, result = [], None
+        for attempt in range(args.max_retries + 1):
+            try:
+                result = run_worker("_fit", fit_job(None if budget >= total_chars else budget, out), work_dir,
+                                    rss_limit_gb=rss_limit, env=_fit_env(args), on_tick=tick)
+                attempts.append({"budget": budget, "ok": True})
+                break
+            except MemoryLimitExceeded as exc:
+                attempts.append({"budget": budget, "ok": False, "reason": str(exc)})
+                plan["trimmed"] = True
+                next_budget = int(budget * 0.6)
+                if next_budget < min_budget or attempt == args.max_retries:
+                    LOGGER.error("%s; giving up (next budget %.1fM chars, minimum %.1fM, attempt %d/%d)",
+                                 exc, next_budget / 1e6, min_budget / 1e6, attempt + 1, args.max_retries + 1)
+                    break
+                LOGGER.warning("%s; retrying on %.1fM chars (attempt %d/%d)",
+                               exc, next_budget / 1e6, attempt + 2, args.max_retries + 1)
+                budget = next_budget
+        if result is None:
+            raise SystemExit("could not train within the memory limit; see warnings above")
+        final_peak = result["peak_rss_gb"]
+        LOGGER.info("trained on %.1fM chars in %.0fs | trainer peak rss %.2f GB",
+                    result["chars"] / 1e6, result["seconds"], final_peak)
+
+        # ---- verify + report (orchestrator loads only the finished tokenizer) ----
+        tok = Tokenizer.from_file(str(out))
+        failures = verify(tok, args.vocab_size, think_start, think_end, not args.no_split_digits)
         meta = {
             "vocab_size": tok.get_vocab_size(with_added_tokens=True),
             "eos_token": EOS_TOKEN, "eos_id": tok.token_to_id(EOS_TOKEN),
             "think_start": think_start, "think_end": think_end,
-            "think_start_id": tok.token_to_id(think_start),
-            "think_end_id": tok.token_to_id(think_end),
-            "split_digits": not args.no_split_digits, "nfc": args.nfc,
-            "reserved": args.reserved, "seed": args.seed,
-            "max_word_chars": args.max_word_chars,
+            "think_start_id": tok.token_to_id(think_start), "think_end_id": tok.token_to_id(think_end),
+            "split_digits": not args.no_split_digits, "nfc": args.nfc, "reserved": args.reserved,
+            "seed": args.seed, "max_word_chars": args.max_word_chars,
+            "max_compress_ratio": args.max_compress_ratio, "max_token_length": args.max_token_length,
             "tokenizer_sha256": sha256_file(out),
             "thesis_module_sha256": sha256_file(Path(args.thesis_module)) if args.thesis_module else None,
-            "corpus": stats, "verify_failures": failures,
-            "memory": {
-                "total_ram_gb": total_ram, "rss_limit_gb": rss_limit,
-                "final_train_peak_rss_gb": final_peak, **mem_info,
-            },
+            "corpus": {k: manifest[k] for k in ("total_chars", "total_docs", "requested_chars",
+                                                "eval_docs", "eval_chars", "cleaning", "parts")},
+            "trained_chars": result["chars"], "verify_failures": failures,
+            "memory": {"total_ram_gb": total_ram, "rss_limit_gb": rss_limit,
+                       "final_train_peak_rss_gb": final_peak, "plan": plan, "attempts": attempts},
             "tokenizers_version": __import__("tokenizers").__version__,
         }
-        Path(str(out) + ".meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False),
-                                                 encoding="utf-8")
+        Path(str(out) + ".meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
         report(tok, eval_docs, args.dims, think_start, think_end)
 
         if wb is not None:
             final: dict[str, Any] = {
                 "tokenizer/vocab_size": meta["vocab_size"],
                 "tokenizer/vocab_multiple_of_64": float(meta["vocab_size"] % 64 == 0),
-                "tokenizer/train_chars": stats.get("train_chars", 0),
-                "tokenizer/train_seconds": elapsed,
+                "tokenizer/train_chars": result["chars"], "tokenizer/train_seconds": result["seconds"],
                 "tokenizer/sha256": meta["tokenizer_sha256"],
-                "verify/failures": len(failures),
-                "verify/passed": float(not failures),
-                "mem/peak_rss_gb": final_peak,
-                "mem/corpus_trimmed": float(mem_info["trimmed"]),
-                "mem/bytes_per_char": mem_info.get("bytes_per_char", 0.0),
-                "corpus/long_runs_removed": stats.get("long_runs_removed", 0),
+                "verify/failures": len(failures), "verify/passed": float(not failures),
+                "mem/trainer_peak_rss_gb": final_peak, "mem/corpus_trimmed": float(plan["trimmed"]),
+                "mem/retries": len(attempts) - 1,
+                **{f"corpus/cleaning/{k}": v for k, v in manifest["cleaning"].items()},
                 **heldout_stats(tok, eval_docs),
             }
+            if plan.get("calibrated"):
+                final.update({"mem/model_a": plan["a"], "mem/model_b": plan["b"]})
             for d in args.dims:
                 final[f"embedding_params/d{d}"] = meta["vocab_size"] * d
-            for name, n_chars in stats.get("chars_by_source", {}).items():
-                final[f"corpus/chars/{name}"] = n_chars
-                final[f"corpus/docs/{name}"] = stats.get("docs_by_source", {}).get(name, 0)
+            for part in manifest["parts"]:
+                final[f"corpus/chars/{part['name']}"] = part["chars"]
+                final[f"corpus/docs/{part['name']}"] = part["docs"]
             wb.log(final)
             wb.summary(final)
 
+        if args.no_keep_corpus:
+            shutil.rmtree(work_dir, ignore_errors=True)
+        else:
+            LOGGER.info("corpus kept for reuse in %s (delete it, or pass --no-keep-corpus, to reclaim disk)", corpus_dir)
         if failures:
             print("\nVERIFICATION FAILED:")
             for f in failures:
@@ -982,19 +1228,30 @@ def cmd_train(args: argparse.Namespace) -> int:
         print(f"\nOK. Wrote {out} (sha256 {meta['tokenizer_sha256'][:16]}...) and {out}.meta.json")
         return 0
     finally:
-        monitor.close()
         if wb is not None:
             wb.finish()
 
 
+def cmd_collect(args: argparse.Namespace) -> int:
+    run_collect(json.loads(Path(args.job).read_text(encoding="utf-8")))
+    return 0
+
+
+def cmd_fit(args: argparse.Namespace) -> int:
+    run_fit(json.loads(Path(args.job).read_text(encoding="utf-8")))
+    return 0
+
+
 def cmd_inspect(args: argparse.Namespace) -> int:
     tok = Tokenizer.from_file(args.tokenizer)
-    thesis = load_thesis_module(args.thesis_module) if args.thesis_module else None
-    think_start = getattr(thesis, "THINK_START", DEFAULT_THINK_START)
-    think_end = getattr(thesis, "THINK_END", DEFAULT_THINK_END)
-    docs: list[str] = []
-    if args.sample_text:
-        docs = [Path(p).read_text(encoding="utf-8", errors="ignore") for p in args.sample_text]
+    meta = _read_json(Path(str(args.tokenizer) + ".meta.json"))
+    think_start = meta.get("think_start", DEFAULT_THINK_START)
+    think_end = meta.get("think_end", DEFAULT_THINK_END)
+    if args.thesis_module:
+        thesis = load_thesis_module(args.thesis_module)
+        think_start = getattr(thesis, "THINK_START", think_start)
+        think_end = getattr(thesis, "THINK_END", think_end)
+    docs = [Path(p).read_text(encoding="utf-8", errors="ignore") for p in (args.sample_text or [])]
     report(tok, docs, args.dims, think_start, think_end)
     failures = verify(tok, tok.get_vocab_size(with_added_tokens=True), think_start, think_end,
                       split_digits=True)
@@ -1006,25 +1263,42 @@ def build_parser(train_defaults: dict[str, Any] | None = None) -> argparse.Argum
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = p.add_subparsers(dest="command", required=True)
 
-    t = sub.add_parser("train", help="train and verify a tokenizer")
+    t = sub.add_parser("train", help="collect, train and verify a tokenizer")
     t.add_argument("--config", default=None,
-                   help="optional YAML tokenizer config (see configs/tokenizer.yaml); "
-                        "explicit CLI flags override values from the file")
+                   help="optional YAML config (see configs/tokenizer.yaml); explicit CLI flags override it")
     t.add_argument("--out", default="modern_reasoning_tokenizer.json")
     t.add_argument("--vocab-size", type=int, default=16384)
     t.add_argument("--thesis-module", default=None,
                    help="path to the thesis .py (real mixture + exact special-token strings)")
     t.add_argument("--corpus", nargs="+", default=None, help="local files/dirs instead of the mixture")
     t.add_argument("--glob", default="*", help="file pattern inside --corpus directories")
+    t.add_argument("--work-dir", default="tokenizer_work",
+                   help="disk directory for the collected corpus and worker files (NOT /dev/shm)")
+    t.add_argument("--no-keep-corpus", action="store_true", help="delete the work dir when done")
+    t.add_argument("--no-reuse-corpus", action="store_true", help="always re-collect the corpus")
     t.add_argument("--max-chars", type=int, default=100_000_000)
     t.add_argument("--max-doc-chars", type=int, default=20_000)
-    t.add_argument("--max-word-chars", type=int, default=100,
-                   help="drop unbroken non-space runs longer than this (base64, hashes, "
-                        "separator lines); they bloat the trainer's word table. 0 = keep all")
+    t.add_argument("--max-word-chars", type=int, default=64,
+                   help="drop unbroken non-space runs longer than this (base64, hashes, separator "
+                        "lines); each is a never-repeating word. 0 = keep all")
+    t.add_argument("--max-compress-ratio", type=float, default=0.70,
+                   help="drop documents (>=1 KB) whose zlib ratio exceeds this (random/base64/hash "
+                        "dumps ~0.75+, prose ~0.5). 0 = off")
+    t.add_argument("--no-dedup", action="store_true", help="keep exact duplicate documents")
     t.add_argument("--max-rss-gb", type=float, default=0.0,
-                   help="peak-RAM budget in GiB: the corpus is trimmed if a calibration "
-                        "run projects a higher peak. 0 = auto (60%% of total/cgroup RAM), "
-                        "negative = disabled")
+                   help="per-worker peak-RAM budget in GiB; the corpus is trimmed if calibration "
+                        "projects more and a worker is killed if it exceeds it. 0 = auto (%d%% of "
+                        "total/cgroup RAM), negative = disabled" % int(AUTO_RSS_FRACTION * 100))
+    t.add_argument("--no-calibrate", action="store_true", help="skip the two-slice memory calibration")
+    t.add_argument("--calibration-chars", type=int, nargs="+", default=[4_000_000, 12_000_000],
+                   help="slice sizes (chars) used to fit the memory model; calibration runs only "
+                        "if the corpus exceeds twice the largest")
+    t.add_argument("--max-retries", type=int, default=3,
+                   help="retries (on 60%% of the corpus) if the watchdog stops the final fit")
+    t.add_argument("--threads", type=int, default=0,
+                   help="trainer threads (0 = auto; 1 also disables parallel feeding => lowest RAM)")
+    t.add_argument("--max-token-length", type=int, default=0,
+                   help="forbid merges longer than this many characters (0 = off; needs tokenizers>=0.15)")
     t.add_argument("--chat-fraction", type=float, default=0.10,
                    help="share of the corpus taken from rendered SFT chat transcripts")
     t.add_argument("--min-frequency", type=int, default=2)
@@ -1032,29 +1306,22 @@ def build_parser(train_defaults: dict[str, Any] | None = None) -> argparse.Argum
     t.add_argument("--no-split-digits", action="store_true")
     t.add_argument("--nfc", action="store_true", help="NFC-normalize (makes decode lossy for non-NFC text)")
     t.add_argument("--no-decontaminate", action="store_true")
-    t.add_argument("--eval-every", type=int, default=50, help="hold out every Nth doc for the report")
+    t.add_argument("--eval-every", type=int, default=50, help="hold out every Nth doc of each source for the report")
     t.add_argument("--eval-cap-chars", type=int, default=5_000_000)
     t.add_argument("--dims", type=int, nargs="+", default=[384, 512, 768])
     t.add_argument("--seed", type=int, default=1026)
     t.add_argument("--wandb", action="store_true",
-                   help="also log corpus/tokenizer metrics to Weights & Biases "
-                        "(standard logging always runs)")
+                   help="also log corpus/tokenizer metrics to Weights & Biases")
     t.add_argument("--wandb-project", default="looped-lm-tokenizer")
-    t.add_argument("--wandb-run-name", default=None,
-                   help="W&B run name (default: auto-generated)")
+    t.add_argument("--wandb-run-name", default=None, help="W&B run name (default: auto-generated)")
     t.add_argument("--wandb-token", default=None,
-                   help="W&B API key; prefer WANDB_API_KEY in the environment, "
-                        "since CLI values can leak through shell history")
+                   help="W&B API key; prefer WANDB_API_KEY in the environment (CLI values leak via history)")
     t.add_argument("--wandb-entity", default=None)
     t.add_argument("--wandb-tags", nargs="*", default=None)
-    t.add_argument("--wandb-mode", choices=["online", "offline", "disabled"],
-                   default="online",
-                   help="'disabled' skips W&B entirely")
+    t.add_argument("--wandb-mode", choices=list(_WANDB_MODES), default="online", help="'disabled' skips W&B")
     t.set_defaults(fn=cmd_train)
     if train_defaults:
-        # Config values are applied as parser defaults so explicitly passed
-        # CLI flags still win.
-        t.set_defaults(**train_defaults)
+        t.set_defaults(**train_defaults)  # YAML values are defaults, so explicit CLI flags win
 
     i = sub.add_parser("inspect", help="report and verify an existing tokenizer.json")
     i.add_argument("--tokenizer", required=True)
@@ -1062,6 +1329,12 @@ def build_parser(train_defaults: dict[str, Any] | None = None) -> argparse.Argum
     i.add_argument("--sample-text", nargs="*", default=None)
     i.add_argument("--dims", type=int, nargs="+", default=[384, 512, 768])
     i.set_defaults(fn=cmd_inspect)
+
+    # internal worker entry points (launched by `train`; not for direct use)
+    for name, fn in (("_collect", cmd_collect), ("_fit", cmd_fit)):
+        w = sub.add_parser(name, help=argparse.SUPPRESS)
+        w.add_argument("--job", required=True)
+        w.set_defaults(fn=fn)
     return p
 
 
@@ -1071,8 +1344,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     train_defaults: dict[str, Any] | None = None
     if raw_argv and raw_argv[0] == "train":
-        # Pre-parse only --config so the full parser can receive YAML values
-        # as defaults; explicit CLI flags then override them normally.
+        # Pre-parse only --config so the full parser can take YAML values as defaults.
         pre = argparse.ArgumentParser(add_help=False)
         pre.add_argument("--config", default=None)
         pre_args, _ = pre.parse_known_args(raw_argv[1:])
