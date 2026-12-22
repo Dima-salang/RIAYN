@@ -186,10 +186,13 @@ import math
 import os
 import random
 import re
+import sys
 import tempfile
+import time
 import types
 from collections import deque
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 from pathlib import Path
@@ -3615,23 +3618,155 @@ def _reduce_max_flag(flag: bool, device: torch.device, world_size: int) -> bool:
     return bool(tensor.item())
 
 
+def _to_python_scalar(value: Any) -> Any:
+    """Convert tensor/NumPy scalars to plain Python values for logging."""
+    if isinstance(value, torch.Tensor):
+        if value.numel() == 1:
+            return value.detach().cpu().item()
+        return value.detach().cpu().tolist()
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    return value
+
+
+def _json_safe(value: Any) -> Any:
+    """Recursively make a value strict-JSON serializable (non-finite -> null)."""
+    value = _to_python_scalar(value)
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if value is None or isinstance(value, (str, int, bool)):
+        return value
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    if isinstance(value, Path):
+        return str(value)
+    return str(value)
+
+
+def _utc_timestamp() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+def _peak_rss_bytes() -> float | None:
+    """Best-effort process peak resident set size in bytes."""
+    try:
+        import resource
+    except ImportError:
+        pass
+    else:
+        rss = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+        # Linux reports KiB; macOS reports bytes.
+        return rss if sys.platform == "darwin" else rss * 1024.0
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class _ProcessMemoryCounters(ctypes.Structure):
+                _fields_ = [
+                    ("cb", wintypes.DWORD),
+                    ("PageFaultCount", wintypes.DWORD),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            counters = _ProcessMemoryCounters()
+            counters.cb = ctypes.sizeof(counters)
+            process = ctypes.windll.kernel32.GetCurrentProcess()
+            if ctypes.windll.psapi.GetProcessMemoryInfo(
+                process, ctypes.byref(counters), counters.cb
+            ):
+                return float(counters.PeakWorkingSetSize)
+        except Exception:
+            return None
+    return None
+
+
+def _memory_metrics(device: torch.device) -> dict[str, float]:
+    """Peak/current accelerator and host memory readings for metrics logs."""
+    metrics: dict[str, float] = {}
+    if device.type == "cuda" and torch.cuda.is_available():
+        try:
+            metrics["perf/gpu_memory_allocated_bytes"] = float(
+                torch.cuda.memory_allocated(device)
+            )
+            metrics["perf/gpu_memory_reserved_bytes"] = float(
+                torch.cuda.memory_reserved(device)
+            )
+            metrics["perf/peak_gpu_memory_allocated_bytes"] = float(
+                torch.cuda.max_memory_allocated(device)
+            )
+            metrics["perf/peak_gpu_memory_reserved_bytes"] = float(
+                torch.cuda.max_memory_reserved(device)
+            )
+        except Exception:
+            pass
+    elif device.type == "mps" and hasattr(torch, "mps"):
+        try:
+            current = getattr(torch.mps, "current_allocated_memory", None)
+            if current is not None:
+                metrics["perf/mps_memory_allocated_bytes"] = float(current())
+            driver = getattr(torch.mps, "driver_allocated_memory", None)
+            if driver is not None:
+                metrics["perf/mps_memory_driver_allocated_bytes"] = float(driver())
+        except Exception:
+            pass
+    rss = _peak_rss_bytes()
+    if rss is not None:
+        metrics["perf/peak_rss_bytes"] = rss
+    return metrics
+
+
 class Logger:
-    """Thin W&B wrapper; a no-op when wandb is disabled or absent."""
+    """Durable JSONL metrics + optional W&B wrapper.
+
+    Every record is appended to ``metrics.jsonl`` (when ``metrics_path`` is
+    supplied) even if W&B is disabled, unavailable, or fails.  W&B receives
+    the same scalar metrics live; at finish the JSONL file is also attached
+    as a W&B artifact when W&B is active.
+    """
 
     def __init__(self, project: str, run_name: str, mode: str, config: dict,
                  job_type: str = "train", run_id: str | None = None,
-                 resume: bool | str | None = None):
+                 resume: bool | str | None = None,
+                 metrics_path: str | Path | None = None):
         self.run = None
         self._wandb = None
+        self._run_name = run_name
+        self._started = time.perf_counter()
+        self._wandb_error_logged = False
+        self._metrics_path = Path(metrics_path) if metrics_path is not None else None
+        self._metrics_fp = None
+        if self._metrics_path is not None:
+            try:
+                self._metrics_path.parent.mkdir(parents=True, exist_ok=True)
+                self._metrics_fp = self._metrics_path.open(
+                    "a", encoding="utf-8"
+                )
+            except OSError as exc:
+                LOGGER.warning(
+                    "Could not open metrics log %s: %s", self._metrics_path, exc
+                )
+                self._metrics_path = None
         if mode == "disabled":
             return
         try:
             import wandb
         except ImportError:
-            LOGGER.warning("wandb is not installed; logging disabled")
+            LOGGER.warning("wandb is not installed; W&B logging disabled")
             return
         if os.environ.get("WANDB_DISABLED", "").lower() in {"1", "true", "yes"}:
-            LOGGER.warning("WANDB_DISABLED is set; logging disabled")
+            LOGGER.warning("WANDB_DISABLED is set; W&B logging disabled")
             return
         self._wandb = wandb
         init_kwargs: dict[str, Any] = dict(
@@ -3641,22 +3776,137 @@ class Logger:
             init_kwargs["id"] = run_id
         if resume:
             init_kwargs["resume"] = "allow" if resume is True else resume
-        self.run = wandb.init(**init_kwargs)
+        try:
+            self.run = wandb.init(**init_kwargs)
+        except Exception as exc:
+            self.run = None
+            self._wandb = None
+            LOGGER.warning(
+                "W&B initialization failed (%s); continuing with local metrics only",
+                exc,
+            )
 
-    def log(self, metrics: dict[str, Any], step: int) -> None:
+    @property
+    def metrics_path(self) -> Path | None:
+        return self._metrics_path
+
+    def _write_record(self, record: dict[str, Any]) -> None:
+        if self._metrics_fp is None:
+            return
+        try:
+            line = json.dumps(
+                _json_safe(record), ensure_ascii=False, allow_nan=False,
+                separators=(",", ":"),
+            )
+            self._metrics_fp.write(line + "\n")
+            self._metrics_fp.flush()
+        except Exception as exc:
+            LOGGER.warning("Could not write metrics.jsonl record: %s", exc)
+
+    def _warn_wandb(self, exc: Exception) -> None:
+        if not self._wandb_error_logged:
+            LOGGER.warning("W&B logging error (local metrics continue): %s", exc)
+            self._wandb_error_logged = True
+
+    def _base_record(self, step: int, kind: str) -> dict[str, Any]:
+        return {
+            "step": int(step),
+            "type": kind,
+            "timestamp": _utc_timestamp(),
+            "session_time_sec": float(time.perf_counter() - self._started),
+        }
+
+    def log(self, metrics: dict[str, Any], step: int, *, kind: str = "metrics") -> None:
+        """Append a scalar metric record locally and send it to W&B."""
+        plain = {str(k): _to_python_scalar(v) for k, v in metrics.items()}
+        record = self._base_record(step, kind)
+        nonfinite = [
+            key for key, value in plain.items()
+            if isinstance(value, float) and not math.isfinite(value)
+        ]
+        record.update(plain)
+        if nonfinite:
+            record["nonfinite_metrics"] = nonfinite
+        self._write_record(record)
         if self.run is not None:
-            self.run.log(metrics, step=int(step))
+            try:
+                self.run.log(plain, step=int(step))
+            except Exception as exc:
+                self._warn_wandb(exc)
+
+    def log_event(self, event: str, payload: dict[str, Any] | None = None,
+                  step: int = 0) -> None:
+        """Record a lifecycle/warning event in JSONL and numeric fields to W&B."""
+        record = self._base_record(step, "event")
+        record["event"] = event
+        data = dict(payload or {})
+        for reserved in ("step", "type", "event", "timestamp", "session_time_sec"):
+            data.pop(reserved, None)
+        record.update(data)
+        self._write_record(record)
+        if self.run is not None:
+            numeric = {
+                f"event/{event}/{key}": float(value)
+                for key, value in data.items()
+                if isinstance(value, (bool, int, float))
+                and (not isinstance(value, float) or math.isfinite(value))
+            }
+            if numeric:
+                try:
+                    self.run.log(numeric, step=int(step))
+                except Exception as exc:
+                    self._warn_wandb(exc)
 
     def log_text(self, key: str, text: str, step: int) -> None:
+        record = self._base_record(step, "text")
+        record["key"] = key
+        record["text"] = text
+        self._write_record(record)
         if self.run is not None:
-            import html
+            try:
+                import html
 
-            self.run.log({key: self._wandb.Html(f"<pre>{html.escape(text)}</pre>")}, step=int(step))
+                self.run.log(
+                    {key: self._wandb.Html(f"<pre>{html.escape(text)}</pre>")},
+                    step=int(step),
+                )
+            except Exception as exc:
+                self._warn_wandb(exc)
+
+    def flush(self) -> None:
+        if self._metrics_fp is not None:
+            try:
+                self._metrics_fp.flush()
+            except OSError:
+                pass
+
+    def _artifact_name(self) -> str:
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "-", self._run_name).strip("-_")
+        return f"{safe or 'run'}-metrics"
 
     def finish(self) -> None:
         if self.run is not None:
-            self.run.finish()
+            if self._metrics_path is not None and self._metrics_path.exists():
+                try:
+                    artifact = self._wandb.Artifact(
+                        name=self._artifact_name(), type="metrics"
+                    )
+                    artifact.add_file(str(self._metrics_path))
+                    self.run.log_artifact(artifact)
+                except Exception as exc:
+                    LOGGER.warning("W&B metrics artifact upload failed: %s", exc)
+            try:
+                self.run.finish()
+            except Exception as exc:
+                LOGGER.warning("W&B finish failed: %s", exc)
             self.run = None
+        self.flush()
+        if self._metrics_fp is not None:
+            try:
+                self._metrics_fp.close()
+            except OSError:
+                pass
+            self._metrics_fp = None
 
 
 def lr_scale(train: TrainConfig, step: int) -> float:
@@ -3960,13 +4210,23 @@ class Trainer:
                 step,
             )
             return
-        upload_checkpoints_to_hf(
+        ok = upload_checkpoints_to_hf(
             repo_id=train.hf_repo_id,
             run_name=self.cfg.run_name,
             folder=out,
             filenames=filenames,
             step=step,
             repo_type=train.hf_repo_type,
+        )
+        self.logger.log_event(
+            "hf_upload",
+            {
+                "ok": bool(ok),
+                "file_count": len(filenames),
+                "files": list(filenames),
+                "repo_type": train.hf_repo_type,
+            },
+            step=step,
         )
 
     def save(
@@ -4010,6 +4270,21 @@ class Trainer:
             checkpoints = sorted(out.glob("step_*.pt"))
             for old in checkpoints[: max(0, len(checkpoints) - self.cfg.train.keep_last_n)]:
                 old.unlink(missing_ok=True)
+        logger = getattr(self, "logger", None)
+        if logger is not None:
+            logger.log_event(
+                "checkpoint",
+                {
+                    "files": list(written),
+                    "is_best": bool(is_best),
+                    "best_val": float(self.best_val),
+                    "selected_weights": "raw",
+                },
+                step=step,
+            )
+            logger.flush()
+        if (out / "metrics.jsonl").exists():
+            written.append("metrics.jsonl")
         self._upload_checkpoint(out, written, step)
 
     def load(self, path: str | Path, reset_optimizer: bool = False) -> int:
@@ -4086,17 +4361,25 @@ class Trainer:
         if self.ema is not None and self.ema.num_updates > 0:
             with self.ema.applied_to(self.raw_model):
                 averaged = self._evaluate_current_weights()
-            metrics.update(
-                val_ema_loss=averaged["val_loss"],
-                val_ema_deep_cce=averaged["val_deep_cce"],
-                val_ema_ppl=averaged["val_ppl"],
-            )
+            for key, value in averaged.items():
+                if key in ("val_tokens", "val_batches"):
+                    continue
+                suffix = key[len("val_"):] if key.startswith("val_") else key
+                metrics[f"val_ema_{suffix}"] = value
         return metrics
 
     def _evaluate_and_checkpoint(self, epoch: int) -> None:
+        started = time.perf_counter()
         metrics = self.evaluate()
+        eval_seconds = max(time.perf_counter() - started, 1e-9)
+        metrics["perf/eval_seconds"] = eval_seconds
+        if metrics.get("val_tokens", 0.0) > 0:
+            metrics["perf/eval_tokens_per_sec"] = (
+                metrics["val_tokens"] / eval_seconds
+            )
+        metrics.update(_memory_metrics(self.device))
         self.history.append(metrics)
-        self.logger.log(metrics, self.step)
+        self.logger.log(metrics, self.step, kind="eval")
         LOGGER.info(
             "eval %d | val_loss %.4f | val_ppl %.1f | tokens %.0f",
             self.step, metrics["val_loss"], metrics["val_ppl"], metrics["val_tokens"],
@@ -4109,6 +4392,16 @@ class Trainer:
         score, weights = best_validation_score(metrics)
         if score < self.best_val:
             self.best_val = score
+            self.logger.log_event(
+                "best_checkpoint",
+                {
+                    "best_val": float(score),
+                    "selected_weights": weights,
+                    "val_loss": float(metrics["val_loss"]),
+                    "val_ema_loss": float(metrics.get("val_ema_loss", float("nan"))),
+                },
+                step=self.step,
+            )
             self.save(self.step, epoch, is_best=True, best_weights=weights)
 
     @torch.no_grad()
@@ -4119,6 +4412,12 @@ class Trainer:
         final_n = 0.0
         deep_sum = 0.0
         count = 0
+        depth_sums: list[float] = []
+        y_rms_sums: list[float] = []
+        ponder_sum = 0.0
+        expected_depth_sum = 0.0
+        mean_steps_sum = 0.0
+        has_ponder = has_expected_depth = has_mean_steps = False
         try:
             for batch in self.val_batches:
                 batch = self._move(batch)
@@ -4130,33 +4429,90 @@ class Trainer:
                     )
                 if out.loss is None:
                     continue
-                n = float(out.diagnostics["n_valid"].item())
-                final_sum += float(out.diagnostics["final_cce_sum"].item())
+                diag = out.diagnostics
+                n = float(diag["n_valid"].item())
+                final_sum += float(diag["final_cce_sum"].item())
                 deep_sum += float(out.loss.item()) * n
                 final_n += n
                 count += 1
+
+                step_losses = diag.get("step_losses")
+                if step_losses is not None:
+                    values = step_losses.detach().float().reshape(-1).cpu().tolist()
+                    if len(depth_sums) < len(values):
+                        depth_sums.extend([0.0] * (len(values) - len(depth_sums)))
+                    for i, value in enumerate(values):
+                        depth_sums[i] += float(value) * n
+                y_rms = diag.get("y_rms")
+                if y_rms is not None and y_rms.numel():
+                    values = y_rms.detach().float().reshape(-1).cpu().tolist()
+                    if len(y_rms_sums) < len(values):
+                        y_rms_sums.extend([0.0] * (len(values) - len(y_rms_sums)))
+                    for i, value in enumerate(values):
+                        y_rms_sums[i] += float(value) * n
+                if "ponder" in diag:
+                    ponder_sum += float(diag["ponder"]) * n
+                    has_ponder = True
+                if "expected_depth" in diag:
+                    expected_depth_sum += float(diag["expected_depth"]) * n
+                    has_expected_depth = True
+                if "mean_steps" in diag:
+                    mean_steps_sum += float(diag["mean_steps"]) * n
+                    has_mean_steps = True
             # DDP validation shards must be summed before computing metrics;
             # otherwise each rank reports a different 1/world subset.
             if self.world_size > 1 and torch.distributed.is_available() and torch.distributed.is_initialized():
                 packed = torch.tensor(
-                    [final_sum, deep_sum, final_n, float(count)],
+                    [
+                        final_sum, deep_sum, final_n, float(count),
+                        ponder_sum, expected_depth_sum, mean_steps_sum,
+                        float(has_ponder), float(has_expected_depth),
+                        float(has_mean_steps),
+                    ],
                     dtype=torch.float64, device=self.device,
                 )
                 torch.distributed.all_reduce(packed, op=torch.distributed.ReduceOp.SUM)
-                final_sum, deep_sum, final_n, count = (
-                    float(packed[0]), float(packed[1]), float(packed[2]), int(packed[3]),
-                )
+                (
+                    final_sum, deep_sum, final_n, count,
+                    ponder_sum, expected_depth_sum, mean_steps_sum,
+                    has_ponder_f, has_expected_f, has_mean_f,
+                ) = packed.tolist()
+                count = int(count)
+                has_ponder = has_ponder_f > 0
+                has_expected_depth = has_expected_f > 0
+                has_mean_steps = has_mean_f > 0
+                if depth_sums:
+                    depths = torch.tensor(depth_sums, dtype=torch.float64, device=self.device)
+                    torch.distributed.all_reduce(depths, op=torch.distributed.ReduceOp.SUM)
+                    depth_sums = depths.tolist()
+                if y_rms_sums:
+                    rms = torch.tensor(y_rms_sums, dtype=torch.float64, device=self.device)
+                    torch.distributed.all_reduce(rms, op=torch.distributed.ReduceOp.SUM)
+                    y_rms_sums = rms.tolist()
             if final_n == 0 or count == 0:
                 raise RuntimeError("Validation produced no valid tokens")
             final_cce = final_sum / final_n
             deep_cce = deep_sum / final_n
-            return {
+            metrics = {
                 "val_loss": final_cce,
                 "val_deep_cce": deep_cce,
                 "val_ppl": math.exp(min(final_cce, 20.0)),
                 "val_tokens": final_n,
                 "val_batches": float(count),
             }
+            for i, total in enumerate(depth_sums):
+                loss = total / final_n
+                metrics[f"val_step_losses/{i}"] = loss
+                metrics[f"val_step_ppl/{i}"] = math.exp(min(loss, 20.0))
+            for i, total in enumerate(y_rms_sums):
+                metrics[f"val_y_rms/{i}"] = total / final_n
+            if has_ponder:
+                metrics["val_ponder"] = ponder_sum / final_n
+            if has_expected_depth:
+                metrics["val_expected_depth"] = expected_depth_sum / final_n
+            if has_mean_steps:
+                metrics["val_mean_steps"] = mean_steps_sum / final_n
+            return metrics
         finally:
             self.model.train(was_training)
 
@@ -4176,17 +4532,24 @@ class Trainer:
             LOGGER.info("sample@%d: %s", step, text.replace("\n", " ")[:200])
         except Exception as exc:  # generation is diagnostic only
             LOGGER.warning("Generation sample failed: %s", exc)
+            self.logger.log_event("generation_failed", {"error": str(exc)}, step=step)
 
     def fit(self) -> dict[str, float]:
         train = self.cfg.train
         accum = self.cfg.data.grad_accum
         self.model.train()
 
+        resume_info: dict[str, Any] = {}
         if train.resume:
             last = Path(self.cfg.output_dir) / self.cfg.run_name / "last.pt"
             if last.exists():
                 self.step = self.load(last, reset_optimizer=train.reset_optimizer)
                 skip = self.step * accum
+                resume_info = {
+                    "path": str(last),
+                    "resumed_step": int(self.step),
+                    "skip_microbatches": int(skip),
+                }
                 # Streaming sources have no cheap seek.  Replaying hundreds of
                 # thousands of batches can take longer than the remaining run.
                 replay_cap = 2_000
@@ -4198,6 +4561,7 @@ class Trainer:
                             next(data_iter)
                         except StopIteration:
                             data_iter = iter(self.train_loader)
+                    resume_info["replay"] = "exact_replay"
                 else:
                     if skip:
                         # Re-seed the shuffle order with the restored step so a
@@ -4215,28 +4579,197 @@ class Trainer:
                             "data order is not preserved).",
                             self.step, skip,
                         )
+                    resume_info["replay"] = (
+                        "restart_stream" if skip else "no_skip"
+                    )
                     data_iter = iter(self.train_loader)
             else:
                 LOGGER.warning("resume=True but %s does not exist; starting fresh", last)
+                resume_info = {"path": str(last), "missing": True, "resumed_step": 0}
                 data_iter = iter(self.train_loader)
         elif self.cfg.init_checkpoint:
             # Phase transition: weights only, fresh optimizer/scheduler/step.
             self.load(self.cfg.init_checkpoint, reset_optimizer=True)
             self.step = 0
             LOGGER.info("Initialized weights from %s (fresh optimizer)", self.cfg.init_checkpoint)
+            resume_info = {
+                "path": str(self.cfg.init_checkpoint),
+                "init_checkpoint": True,
+                "resumed_step": 0,
+            }
             data_iter = iter(self.train_loader)
         else:
             data_iter = iter(self.train_loader)
+        if resume_info:
+            self.logger.log_event("resume", resume_info, step=self.step)
 
         attempts = 0
         run_loss = run_cce = run_final = 0.0
         run_loss_n = run_final_n = 0.0
-        run_step_losses: list[float] = []
+        run_step_loss_sums: list[float] = []
+        run_y_rms_sums: list[float] = []
+        run_ponder_sum = 0.0
+        run_expected_depth_sum = 0.0
+        run_mean_steps_sum = 0.0
         grad_norm = 0.0
         epoch = 0
+        flops_per_token = float(estimate_training_flops(self.cfg.model, 1))
+        params_total, params_trainable = count_parameters(self.raw_model)
+        tokens_per_step = float(
+            accum * self.cfg.data.batch_size * self.cfg.data.seq_len * self.world_size
+        )
+        last_logged_step = self.step
+        last_logged_tokens = float(self.step) * tokens_per_step
+        train_seconds = 0.0
+        window_train_seconds = 0.0
+        run_start_wall = time.perf_counter()
+        last_lr = float(train.lr)
+        last_layer_gnorms: dict[str, float] = {}
+        if self.device.type == "cuda" and torch.cuda.is_available():
+            try:
+                torch.cuda.reset_peak_memory_stats(self.device)
+            except Exception:
+                pass
+        raw_cfg = getattr(self.raw_model, "config", None)
+        is_recursive = bool(
+            raw_cfg is not None and getattr(raw_cfg, "arch", "") == "recursive"
+        )
+        is_fast_last = bool(
+            is_recursive
+            and getattr(self.raw_model, "fast_last_step", False)
+            and getattr(raw_cfg, "deep_supervision", "") == "last"
+            and not getattr(raw_cfg, "use_act", False)
+        )
+        device_name = ""
+        if self.device.type == "cuda" and torch.cuda.is_available():
+            try:
+                device_name = torch.cuda.get_device_name(self.device)
+            except Exception:
+                device_name = ""
+        self.logger.log_event(
+            "run_start",
+            {
+                "run_name": self.cfg.run_name,
+                "phase": train.phase,
+                "arch": self.cfg.model.arch,
+                "seed": train.seed,
+                "device": str(self.device),
+                "device_name": device_name,
+                "torch_version": torch.__version__,
+                "cuda_version": torch.version.cuda or "",
+                "world_size": self.world_size,
+                "rank": self.rank,
+                "start_step": self.step,
+                "steps": train.steps,
+                "resume_requested": bool(train.resume),
+                "tokens_per_step": tokens_per_step,
+                "tokens_total_estimate": float(train.steps) * tokens_per_step,
+                "flops_per_token_estimate": flops_per_token,
+                "parameters_total": params_total,
+                "parameters_trainable": params_trainable,
+                "param_estimate": self.cfg.model.param_estimate,
+                "block_applications": self.cfg.model.block_applications,
+                "unique_blocks": self.cfg.model.unique_blocks,
+                "schedule": train.schedule,
+                "lr": train.lr,
+                "precision": train.precision,
+                "compile": bool(train.compile),
+                "deterministic": bool(train.deterministic),
+                "tf32": bool(train.tf32),
+                "ema": bool(train.ema),
+                "ema_decay": train.ema_decay,
+                "deep_supervision": self.cfg.model.deep_supervision,
+                "truncate_recurrence": bool(self.cfg.model.truncate_recurrence),
+                "qk_norm": bool(self.cfg.model.qk_norm),
+                "tokenizer_path": str(self.cfg.tokenizer_path),
+                "tokenizer_sha256": sha256_file(self.cfg.tokenizer_path) or "",
+                "config": self.cfg.to_dict(),
+            },
+            step=self.step,
+        )
+
+        def _add_window_time(started: float) -> None:
+            nonlocal train_seconds, window_train_seconds
+            elapsed = max(time.perf_counter() - started, 0.0)
+            train_seconds += elapsed
+            window_train_seconds += elapsed
+
+        def _emit_train_metrics(
+            lr_value: float, grad_value: float, layer_gnorms: dict[str, float],
+        ) -> None:
+            nonlocal run_loss, run_cce, run_final, run_loss_n, run_final_n
+            nonlocal run_ponder_sum, run_expected_depth_sum, run_mean_steps_sum
+            nonlocal window_train_seconds, last_logged_step, last_logged_tokens
+            nonlocal last_lr, last_layer_gnorms
+            n_loss = max(run_loss_n, 1.0)
+            n_final = max(run_final_n, 1.0)
+            tokens = self.step * tokens_per_step
+            delta_tokens = max(tokens - last_logged_tokens, 0.0)
+            delta_steps = max(self.step - last_logged_step, 1)
+            elapsed = max(window_train_seconds, 0.0)
+            tokens_per_sec = delta_tokens / elapsed if elapsed > 0.0 else 0.0
+            now_wall = max(time.perf_counter() - run_start_wall, 1e-9)
+            metrics: dict[str, Any] = {
+                "train/loss": run_loss / n_loss,
+                "train/cce": run_cce / n_loss,
+                "train/final_cce": run_final / n_final,
+                "train/ppl": math.exp(min(run_final / n_final, 20.0)),
+                "train/mean_steps": run_mean_steps_sum / n_loss,
+                "train/lr": lr_value,
+                "train/lr_scale": lr_value / train.lr if train.lr else 0.0,
+                "train/grad_norm": grad_value,
+                "train/tokens_seen": float(tokens),
+                "train/supervised_tokens": run_loss_n,
+                "train/step": float(self.step),
+                "perf/window_train_seconds": elapsed,
+                "perf/train_seconds": train_seconds,
+                "perf/window_tokens": float(delta_tokens),
+                "perf/window_steps": float(delta_steps),
+                "perf/tokens_per_sec": tokens_per_sec,
+                "perf/step_time_sec": elapsed / delta_steps if elapsed > 0.0 else 0.0,
+                "perf/flops_per_sec": tokens_per_sec * flops_per_token,
+                "perf/tflops": tokens_per_sec * flops_per_token / 1e12,
+                "perf/elapsed_wall_seconds": now_wall,
+                "perf/overall_tokens_per_sec": tokens / now_wall,
+            }
+            if is_recursive:
+                metrics["train/ponder"] = run_ponder_sum / n_loss
+                metrics["train/expected_depth"] = run_expected_depth_sum / n_loss
+            if self.ema is not None:
+                metrics["train/ema_num_updates"] = float(self.ema.num_updates)
+                metrics["train/ema_weight_sum"] = float(self.ema.weight_sum)
+            for i, total in enumerate(run_step_loss_sums):
+                depth_idx = i
+                if is_fast_last and len(run_step_loss_sums) == 1:
+                    depth_idx = int(getattr(raw_cfg, "max_y_steps", 1)) - 1
+                metrics[f"train/step_losses/{depth_idx}"] = total / n_loss
+            for i, total in enumerate(run_y_rms_sums):
+                metrics[f"train/y_rms/{i}"] = total / n_loss
+            for name, value in layer_gnorms.items():
+                metrics[f"grad/{name}"] = value
+            metrics.update(_memory_metrics(self.device))
+            self.logger.log(metrics, self.step, kind="train")
+            LOGGER.info(
+                "step %d/%d | loss %.4f | final_ce %.4f | ppl %.1f | lr %.2e | "
+                "gnorm %.3f | tok/s %.0f | tokens %s",
+                self.step, train.steps, metrics["train/loss"],
+                metrics["train/final_cce"], metrics["train/ppl"], lr_value,
+                grad_value, tokens_per_sec, fmt_int(tokens),
+            )
+            run_loss = run_cce = run_final = 0.0
+            run_loss_n = run_final_n = 0.0
+            run_step_loss_sums.clear()
+            run_y_rms_sums.clear()
+            run_ponder_sum = run_expected_depth_sum = run_mean_steps_sum = 0.0
+            window_train_seconds = 0.0
+            last_logged_step = self.step
+            last_logged_tokens = float(tokens)
+            last_lr = lr_value
+            last_layer_gnorms = dict(layer_gnorms)
 
         pbar = tqdm_range(train.steps - self.step, "train", initial=self.step, total=train.steps)
         while self.step < train.steps:
+            step_started = time.perf_counter()
             # Prefetch one accumulation window.  SFT microbatches can have very
             # different supervised-token counts, so the window is weighted by
             # the global token count rather than by microbatch.
@@ -4264,6 +4797,11 @@ class Trainer:
                 self.optimizer.zero_grad(set_to_none=True)
                 attempts = 0
                 LOGGER.warning("Accumulation window has no supervised tokens; skipping")
+                self.logger.log_event(
+                    "skipped_step",
+                    {"reason": "no_supervised_tokens", "bad_steps": self.bad_steps},
+                    step=self.step,
+                )
                 if self.bad_steps >= 10:
                     raise RuntimeError("Ten empty/non-finite windows; aborting")
                 continue
@@ -4295,13 +4833,37 @@ class Trainer:
                     self.scaler.scale(loss_scaled).backward()
 
                 with torch.no_grad():
-                    n = float(out.diagnostics["n_valid"].item())
+                    diag = out.diagnostics
+                    n = float(diag["n_valid"].item())
                     run_loss += float(loss.item()) * n
-                    run_cce += float(out.diagnostics["cce"].item()) * n
-                    run_final += float(out.diagnostics["final_cce"].item()) * n
+                    run_cce += float(diag["cce"].item()) * n
+                    run_final += float(diag["final_cce"].item()) * n
                     run_loss_n += n
                     run_final_n += n
-                    run_step_losses.append(float(out.diagnostics["step_losses"][-1].item()))
+                    step_losses = diag.get("step_losses")
+                    if step_losses is not None:
+                        values = step_losses.detach().float().reshape(-1).cpu().tolist()
+                        if len(run_step_loss_sums) < len(values):
+                            run_step_loss_sums.extend(
+                                [0.0] * (len(values) - len(run_step_loss_sums))
+                            )
+                        for i, value in enumerate(values):
+                            run_step_loss_sums[i] += float(value) * n
+                    y_rms = diag.get("y_rms")
+                    if y_rms is not None and y_rms.numel():
+                        values = y_rms.detach().float().reshape(-1).cpu().tolist()
+                        if len(run_y_rms_sums) < len(values):
+                            run_y_rms_sums.extend(
+                                [0.0] * (len(values) - len(run_y_rms_sums))
+                            )
+                        for i, value in enumerate(values):
+                            run_y_rms_sums[i] += float(value) * n
+                    if "ponder" in diag:
+                        run_ponder_sum += float(diag["ponder"]) * n
+                    if "expected_depth" in diag:
+                        run_expected_depth_sum += float(diag["expected_depth"]) * n
+                    if "mean_steps" in diag:
+                        run_mean_steps_sum += float(diag["mean_steps"]) * n
             if any_bad:
                 self.bad_steps += 1
                 self.optimizer.zero_grad(set_to_none=True)
@@ -4309,6 +4871,11 @@ class Trainer:
                 LOGGER.warning(
                     "Non-finite loss in accumulation window at step %d; skipping window on all ranks",
                     self.step,
+                )
+                self.logger.log_event(
+                    "skipped_step",
+                    {"reason": "nonfinite_loss", "bad_steps": self.bad_steps},
+                    step=self.step,
                 )
                 if self.bad_steps >= 10:
                     raise RuntimeError("Ten non-finite accumulation windows; aborting")
@@ -4336,6 +4903,11 @@ class Trainer:
                 LOGGER.warning(
                     "Non-finite grad norm at step %d; skipping update on all ranks", self.step
                 )
+                self.logger.log_event(
+                    "skipped_step",
+                    {"reason": "nonfinite_grad", "bad_steps": self.bad_steps},
+                    step=self.step,
+                )
                 if self.bad_steps >= 10:
                     raise RuntimeError("Ten non-finite updates; aborting")
                 continue
@@ -4351,35 +4923,10 @@ class Trainer:
             self.bad_steps = 0
             attempts = 0
             pbar.update(1)
+            _add_window_time(step_started)
 
             if self.step % train.log_every == 0 or self.step == 1:
-                lr = lr_used  # the LR of the update just taken
-                tokens = self.step * accum * self.cfg.data.batch_size * self.cfg.data.seq_len * self.world_size
-                metrics = {
-                    "train/loss": run_loss / max(run_loss_n, 1.0),
-                    "train/cce": run_cce / max(run_loss_n, 1.0),
-                    "train/final_cce": run_final / max(run_final_n, 1.0),
-                    "train/ppl": math.exp(min(run_final / max(run_final_n, 1.0), 20.0)),
-                    "train/lr": lr,
-                    "train/grad_norm": grad_norm,
-                    "train/tokens_seen": float(tokens),
-                    "train/supervised_tokens": run_loss_n,
-                    "train/step": float(self.step),
-                }
-                self.logger.log(metrics, self.step)
-                LOGGER.info(
-                    "step %d/%d | loss %.4f | final_ce %.4f | ppl %.1f | lr %.2e | gnorm %.3f | tokens %s",
-                    self.step, train.steps, metrics["train/loss"], metrics["train/final_cce"],
-                    metrics["train/ppl"], lr, grad_norm, fmt_int(tokens),
-                )
-                if layer_gnorms:
-                    self.logger.log(
-                        {f"grad/{name}": value for name, value in layer_gnorms.items()},
-                        self.step,
-                    )
-                run_loss = run_cce = run_final = 0.0
-                run_loss_n = run_final_n = 0.0
-                run_step_losses.clear()
+                _emit_train_metrics(lr_used, grad_norm, layer_gnorms)
 
             if self.step % train.eval_every == 0:
                 self._evaluate_and_checkpoint(epoch)
@@ -4401,11 +4948,26 @@ class Trainer:
                     break
 
         pbar.close()
+        if run_loss_n > 0.0:
+            _emit_train_metrics(last_lr, grad_norm, last_layer_gnorms)
         # The fully cooled-down (or averaged) final weights must be scored even
         # when the last step is not a multiple of eval_every.
         if ((train.ema or train.schedule == "wsd") and self.step > 0
                 and self.step % train.eval_every != 0):
             self._evaluate_and_checkpoint(epoch)
+        self.logger.log_event(
+            "run_end",
+            {
+                "steps": int(self.step),
+                "best_val": float(self.best_val),
+                "bad_steps": int(self.bad_steps),
+                "elapsed_wall_seconds": float(time.perf_counter() - run_start_wall),
+                "train_seconds": float(train_seconds),
+                "tokens_seen": float(self.step * tokens_per_step),
+                "eval_count": len(self.history),
+            },
+            step=self.step,
+        )
         self.save(self.step, epoch)
         return {"best_val": self.best_val, "steps": float(self.step)}
 
@@ -5111,9 +5673,148 @@ def run_self_tests() -> int:
             assert "step_0000002.pt" in seen[-1][1]
             assert "best.pt" not in seen[-1][1]
             assert (Path(tmp) / "r" / "step_0000002.pt").exists()
+            assert "metrics.jsonl" not in seen[-1][1]
+            (Path(tmp) / "r" / "metrics.jsonl").write_text(
+                '{"step":2}\n', encoding="utf-8"
+            )
             trainer.save(3, is_best=True)
             assert "best.pt" in seen[-1][1]
             assert "step_0000003.pt" not in seen[-1][1]
+            assert "metrics.jsonl" in seen[-1][1]
+
+    def test_metrics_logging() -> None:
+        class FakeArtifact:
+            def __init__(self, name: str, type: str) -> None:
+                self.name = name
+                self.type = type
+                self.files: list[str] = []
+
+            def add_file(self, path: str) -> None:
+                self.files.append(path)
+
+        class FakeRun:
+            def __init__(self) -> None:
+                self.logged: list[tuple[dict[str, Any], int | None]] = []
+                self.artifacts: list[FakeArtifact] = []
+                self.finished = False
+
+            def log(self, data: dict[str, Any], step: int | None = None) -> None:
+                if "boom" in data:
+                    raise RuntimeError("log failed")
+                self.logged.append((data, step))
+
+            def log_artifact(self, artifact: FakeArtifact) -> None:
+                self.artifacts.append(artifact)
+
+            def finish(self) -> None:
+                self.finished = True
+
+        with tempfile.TemporaryDirectory(prefix="metrics-log-") as tmp:
+            path = Path(tmp) / "metrics.jsonl"
+            logger = Logger(
+                "proj", "run", "disabled", {"a": 1}, metrics_path=path
+            )
+            logger.log(
+                {
+                    "train/loss": torch.tensor(1.5),
+                    "train/ppl": 2.0,
+                    "bad": float("nan"),
+                    "vec": torch.tensor([1.0, 2.0]),
+                },
+                step=3,
+                kind="train",
+            )
+            logger.log_event("resumed", {"step_count": 3, "note": "x"}, step=3)
+            logger.log_text("sample", "hello", step=3)
+            logger.finish()
+            lines = path.read_text(encoding="utf-8").splitlines()
+            assert len(lines) == 3
+            recs = [json.loads(line) for line in lines]
+            assert recs[0]["type"] == "train" and recs[0]["step"] == 3
+            assert recs[0]["train/loss"] == 1.5
+            assert recs[0]["bad"] is None
+            assert "bad" in recs[0]["nonfinite_metrics"]
+            assert recs[0]["vec"] == [1.0, 2.0]
+            assert "timestamp" in recs[0] and "session_time_sec" in recs[0]
+            assert recs[1]["type"] == "event" and recs[1]["event"] == "resumed"
+            assert recs[1]["step_count"] == 3
+            assert recs[2]["type"] == "text" and recs[2]["text"] == "hello"
+            # A resumed run appends and preserves old records.
+            logger2 = Logger(
+                "proj", "run", "disabled", {"a": 1}, metrics_path=path
+            )
+            logger2.log({"train/loss": 1.25}, step=4)
+            logger2.finish()
+            lines2 = path.read_text(encoding="utf-8").splitlines()
+            assert len(lines2) == 4 and lines2[0] == lines[0]
+            assert json.loads(lines2[-1])["step"] == 4
+
+            fake_run = FakeRun()
+            init_calls: dict[str, Any] = {}
+
+            def fake_init(**kwargs: Any) -> FakeRun:
+                init_calls.update(kwargs)
+                return fake_run
+
+            fake_wandb = types.SimpleNamespace(
+                init=fake_init,
+                Html=lambda text: text,
+                Artifact=FakeArtifact,
+            )
+            old_wandb = sys.modules.get("wandb")
+            old_disabled = os.environ.pop("WANDB_DISABLED", None)
+            sys.modules["wandb"] = fake_wandb
+            try:
+                wpath = Path(tmp) / "wandb-metrics.jsonl"
+                wlogger = Logger(
+                    "proj2", "run-2", "online", {"seed": 1}, metrics_path=wpath
+                )
+                wlogger.log(
+                    {"train/loss": torch.tensor(0.5), "train/step": 1},
+                    step=1, kind="train",
+                )
+                wlogger.log_event(
+                    "note", {"count": 2, "text": "ignored"}, step=1
+                )
+                wlogger.log_text("generation/sample", "<hi>", step=1)
+                wlogger.log({"boom": 1}, step=2)
+                wlogger.finish()
+                assert init_calls["project"] == "proj2"
+                assert init_calls["config"] == {"seed": 1}
+                assert fake_run.finished
+                assert len(fake_run.logged) == 3
+                assert fake_run.logged[0] == (
+                    {"train/loss": 0.5, "train/step": 1}, 1
+                )
+                assert fake_run.logged[1] == ({"event/note/count": 2.0}, 1)
+                assert fake_run.logged[2] == (
+                    {"generation/sample": "<pre>&lt;hi&gt;</pre>"}, 1
+                )
+                assert len(fake_run.artifacts) == 1
+                artifact = fake_run.artifacts[0]
+                assert artifact.name == "run-2-metrics"
+                assert artifact.files == [str(wpath)]
+                assert len(wpath.read_text(encoding="utf-8").splitlines()) == 4
+
+                def failing_init(**kwargs: Any) -> Any:
+                    raise RuntimeError("offline")
+
+                sys.modules["wandb"] = types.SimpleNamespace(init=failing_init)
+                fpath = Path(tmp) / "failed-init.jsonl"
+                flogger = Logger(
+                    "proj3", "run-3", "online", {}, metrics_path=fpath
+                )
+                flogger.log({"train/loss": 9.0}, step=1)
+                flogger.finish()
+                assert json.loads(fpath.read_text(encoding="utf-8"))[
+                    "train/loss"
+                ] == 9.0
+            finally:
+                sys.modules.pop("wandb", None)
+                if old_wandb is not None:
+                    sys.modules["wandb"] = old_wandb
+                if old_disabled is not None:
+                    os.environ["WANDB_DISABLED"] = old_disabled
 
     def test_wsd_schedule() -> None:
         base = dict(steps=100, warmup_ratio=0.1, min_lr_ratio=0.01, schedule="wsd")
@@ -5319,6 +6020,7 @@ def run_self_tests() -> int:
     check("every config field and YAML key has a CLI flag", test_all_config_fields_have_cli_flags)
     check("W&B run id and resume config", test_wandb_resume_config)
     check("optional HF checkpoint upload config and helper", test_hf_upload)
+    check("metrics.jsonl logging, resume append, W&B mirror", test_metrics_logging)
     check("WSD schedule values and validation", test_wsd_schedule)
     check("EMA equals its closed form and restores weights", test_ema_closed_form)
     check("EMA checkpoint and best-score selection", test_ema_checkpoint_selection)
@@ -5328,7 +6030,7 @@ def run_self_tests() -> int:
 
     if failures:
         raise AssertionError(f"Self-tests failed: {failures}")
-    LOGGER.info("All %d self-tests passed", 31)
+    LOGGER.info("All %d self-tests passed", 32)
     return 0
 
 
@@ -5365,6 +6067,12 @@ def run_smoke_tests() -> int:
     """End-to-end offline test for pretrain and SFT phases."""
     configure_logging()
     tokenizer = CharTokenizer()
+
+    def read_metrics(path: Path) -> list[dict[str, Any]]:
+        assert path.exists(), f"missing metrics log {path}"
+        lines = [line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        return [json.loads(line) for line in lines]
+
     with tempfile.TemporaryDirectory(prefix="looped-smoke-") as tmp:
         for phase in ("pretrain", "sft"):
             cfg = _smoke_config(phase, tmp)
@@ -5372,11 +6080,47 @@ def run_smoke_tests() -> int:
             train_loader, val_batches = build_dataloaders(
                 cfg, tokenizer, rank=0, world_size=1, smoke=True
             )
-            logger = Logger(cfg.wandb_project, cfg.run_name, "disabled", cfg.to_dict())
-            stats = run_training(
-                cfg, tokenizer, model, train_loader, val_batches,
-                torch.device("cpu"), logger,
+            metrics_path = Path(tmp) / cfg.run_name / "metrics.jsonl"
+            logger = Logger(
+                cfg.wandb_project, cfg.run_name, "disabled", cfg.to_dict(),
+                metrics_path=metrics_path,
             )
+            try:
+                stats = run_training(
+                    cfg, tokenizer, model, train_loader, val_batches,
+                    torch.device("cpu"), logger,
+                )
+            finally:
+                logger.finish()
+            records = read_metrics(metrics_path)
+            assert {r["type"] for r in records} >= {"train", "eval", "event"}
+            events = {r.get("event") for r in records if r["type"] == "event"}
+            assert {"run_start", "run_end"} <= events
+            train_rec = next(r for r in records if r["type"] == "train")
+            for key in (
+                "train/loss", "train/cce", "train/final_cce", "train/ppl",
+                "train/mean_steps", "train/lr", "train/lr_scale",
+                "train/grad_norm", "train/tokens_seen",
+                "train/supervised_tokens", "train/step", "train/step_losses/1",
+                "train/y_rms/0", "train/ponder", "train/expected_depth",
+                "perf/window_train_seconds", "perf/train_seconds",
+                "perf/window_tokens", "perf/window_steps", "perf/tokens_per_sec",
+                "perf/step_time_sec", "perf/flops_per_sec", "perf/tflops",
+                "perf/elapsed_wall_seconds", "perf/overall_tokens_per_sec",
+            ):
+                assert key in train_rec, f"{phase}: train log missing {key}"
+            assert train_rec["perf/tokens_per_sec"] > 0, f"{phase}: missing throughput"
+            assert train_rec["perf/window_train_seconds"] > 0
+            eval_rec = next(r for r in records if r["type"] == "eval")
+            for key in (
+                "val_loss", "val_deep_cce", "val_ppl", "val_tokens",
+                "val_batches", "val_step_losses/0", "val_step_losses/1",
+                "val_y_rms/0", "val_ponder", "val_expected_depth",
+                "perf/eval_seconds", "perf/eval_tokens_per_sec",
+            ):
+                assert key in eval_rec, f"{phase}: eval log missing {key}"
+            assert eval_rec["perf/eval_seconds"] > 0
+            assert eval_rec["perf/eval_tokens_per_sec"] > 0
             ckpt_path = Path(tmp) / cfg.run_name / "last.pt"
             assert ckpt_path.exists(), f"missing checkpoint {ckpt_path}"
             payload = torch.load(ckpt_path, map_location="cpu", weights_only=True)
@@ -5391,6 +6135,8 @@ def run_smoke_tests() -> int:
                         stats["best_val"], int(stats["steps"]))
 
         # Resume the pretrain run for one more step to exercise --resume.
+        pretrain_metrics = Path(tmp) / "smoke-pretrain" / "metrics.jsonl"
+        before_lines = pretrain_metrics.read_text(encoding="utf-8").splitlines()
         resume_base = _smoke_config("pretrain", tmp)
         resume_cfg = resume_base.model_copy(
             update={
@@ -5405,13 +6151,28 @@ def run_smoke_tests() -> int:
         )
         logger = Logger(
             resume_cfg.wandb_project, resume_cfg.run_name, "disabled",
-            resume_cfg.to_dict(),
+            resume_cfg.to_dict(), metrics_path=pretrain_metrics,
         )
-        stats = run_training(
-            resume_cfg, tokenizer, model, train_loader, val_batches,
-            torch.device("cpu"), logger,
-        )
+        try:
+            stats = run_training(
+                resume_cfg, tokenizer, model, train_loader, val_batches,
+                torch.device("cpu"), logger,
+            )
+        finally:
+            logger.finish()
         assert int(stats["steps"]) == 3, f"resume did not advance to step 3: {stats}"
+        after_lines = pretrain_metrics.read_text(encoding="utf-8").splitlines()
+        assert len(after_lines) > len(before_lines)
+        assert after_lines[: len(before_lines)] == before_lines
+        resumed_records = read_metrics(pretrain_metrics)
+        assert any(
+            r["type"] == "event" and r.get("event") == "resume"
+            for r in resumed_records[len(before_lines):]
+        )
+        assert any(
+            r.get("type") == "train" and r.get("step") == 3
+            for r in resumed_records[len(before_lines):]
+        )
         payload = torch.load(
             Path(tmp) / resume_cfg.run_name / "last.pt",
             map_location="cpu", weights_only=True,
@@ -5431,13 +6192,27 @@ def run_smoke_tests() -> int:
         train_loader, val_batches = build_dataloaders(
             cfg, tokenizer, rank=0, world_size=1, smoke=True
         )
-        logger = Logger(cfg.wandb_project, cfg.run_name, "disabled", cfg.to_dict())
-        run_training(cfg, tokenizer, model, train_loader, val_batches,
-                     torch.device("cpu"), logger)
+        ema_metrics_path = Path(tmp) / cfg.run_name / "metrics.jsonl"
+        logger = Logger(
+            cfg.wandb_project, cfg.run_name, "disabled", cfg.to_dict(),
+            metrics_path=ema_metrics_path,
+        )
+        try:
+            run_training(cfg, tokenizer, model, train_loader, val_batches,
+                         torch.device("cpu"), logger)
+        finally:
+            logger.finish()
         out_dir = Path(tmp) / cfg.run_name
         last = torch.load(out_dir / "last.pt", map_location="cpu", weights_only=True)
         branch = torch.load(out_dir / "stable_end.pt", map_location="cpu", weights_only=True)
         assert last["ema"]["num_updates"] == 5 and branch["step"] == 3
+        ema_records = read_metrics(ema_metrics_path)
+        final_eval = [r for r in ema_records if r["type"] == "eval"][-1]
+        for key in ("val_ema_loss", "val_ema_ppl", "val_ema_deep_cce"):
+            assert key in final_eval, f"EMA eval log missing {key}"
+        assert "best_checkpoint" in {
+            r.get("event") for r in ema_records if r["type"] == "event"
+        }
         load_model_weights(model, out_dir / "last.pt", "ema")
         for name, param in model.named_parameters():
             assert torch.equal(param, last["ema"]["shadow"][name])
@@ -6102,6 +6877,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 cfg.wandb_mode if rank == 0 else "disabled",
                 cfg.to_dict(), job_type=cfg.train.phase,
                 run_id=cfg.wandb_run_id, resume=cfg.wandb_resume,
+                metrics_path=(out_dir / "metrics.jsonl") if rank == 0 else None,
             )
             try:
                 stats = run_training(
