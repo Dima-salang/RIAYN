@@ -4840,6 +4840,28 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--phase", choices=["pretrain", "sft", "rl"], default=None,
         help="'rl' means rejection-sampling fine-tuning (RFT/STaR), not policy gradient",
     )
+    p.add_argument(
+        "--deep-supervision", "--model-deep-supervision",
+        dest="config_overrides", action=_ConfigOverrideAction,
+        path="model.deep_supervision",
+        choices=["uniform", "last", "decay"],
+        help="recursive training objective across outer steps: uniform (mean over "
+             "depths), last (final-step loss only), or decay (later depths weighted more)",
+    )
+    trunc_group = p.add_mutually_exclusive_group()
+    trunc_group.add_argument(
+        "--truncate-recurrence", "--model-truncate-recurrence",
+        dest="config_overrides", action=_ConfigOverrideAction,
+        path="model.truncate_recurrence", nargs=0, const=True,
+        help="enable truncated BPTT (detach recurrent y/z states between outer "
+             "steps during training; no effect on inference)",
+    )
+    trunc_group.add_argument(
+        "--no-truncate-recurrence", "--no-model-truncate-recurrence",
+        dest="config_overrides", action=_ConfigOverrideAction,
+        path="model.truncate_recurrence", nargs=0, const=False,
+        help="disable truncated BPTT even if enabled in the config",
+    )
     p.add_argument("--tokenizer", type=str, default=None, help="tokenizer.json path")
     p.add_argument("--eos-token", type=str, default=None,
                    help="EOS token string (needed if it cannot be inferred)")
