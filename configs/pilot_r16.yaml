@@ -34,8 +34,8 @@ model:
   max_y_steps: 2
   max_z_steps: 1
   use_act: false
-  deep_supervision: uniform
-  truncate_recurrence: false
+  deep_supervision: last
+  truncate_recurrence: true
   gradient_checkpointing: false
 
 train:
