@@ -39,7 +39,7 @@ import time
 from pathlib import Path
 from typing import Any, Sequence
 
-DEFAULT_PATTERNS = ("last.pt", "best.pt", "config.json")
+DEFAULT_PATTERNS = ("last.pt", "best.pt", "metrics.jsonl", "config.json")
 
 
 def _import_hub():
