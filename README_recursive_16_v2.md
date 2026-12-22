@@ -263,11 +263,11 @@ python thesis_recursive_16_pretrain_v2.py smoke-test
 `self-test` checks RoPE norm preservation, causal invariance, KV-cache
 equivalence, loss masking, left padding, gradient flow, generation, chat masks,
 recursive RMS stability, pure-NLL diagnostics, content-hash holdout /
-decontamination helpers, evaluation coverage accounting, and answer/statistics
-utilities. `smoke-test` trains and evaluates both pretraining and SFT on
-synthetic data, writes a resumable checkpoint, and reloads it with
-`weights_only=True`. Both tests are offline; smoke-test disables benchmark
-decontamination.
+decontamination helpers, evaluation coverage accounting, answer/statistics
+utilities, and `metrics.jsonl`/W&B/HF logging. `smoke-test` trains and evaluates
+both pretraining and SFT on synthetic data, writes and resumes `metrics.jsonl`
+and a resumable checkpoint, and reloads it with `weights_only=True`. Both tests
+are offline; smoke-test disables benchmark decontamination.
 
 ## Data and tokenizer
 
@@ -487,8 +487,8 @@ blocks.
 Use a private Hugging Face **Dataset** repo such as `<HF_USER>/thesis-runs` as
 artifact storage. It mirrors `$RUNS/<run_name>/` (for example
 `<run_name>/last.pt`, `<run_name>/best.pt`, `<run_name>/config.json`,
-`<run_name>/step_*.pt`). Code and configs stay in GitHub; checkpoints stay out
-of Git.
+`<run_name>/metrics.jsonl`, `<run_name>/step_*.pt`). Code and configs stay in
+GitHub; checkpoints stay out of Git.
 
 ### Setup
 
@@ -528,12 +528,12 @@ of Git.
    [Paths once per session](#paths-once-per-session).
 
 **What `hf_sync.py` stores.** By default `hf_sync.py` syncs `last.pt`,
-`best.pt`, and `config.json`, which is everything `--resume` and SFT
-initialization need. Add `--pattern "step_*.pt"` only if you also want the
-periodic step checkpoints from `hf_sync.py`; the Hub keeps old ones unless you
-delete them, so syncing all `step_*.pt` can use many GB over a full run. (The
-training script's built-in automatic upload below uploads every step checkpoint
-at each `checkpoint_every` step.)
+`best.pt`, `metrics.jsonl`, and `config.json`, which is everything `--resume`,
+SFT initialization, and post-hoc metric analysis need. Add `--pattern "step_*.pt"`
+only if you also want the periodic step checkpoints from `hf_sync.py`; the Hub
+keeps old ones unless you delete them, so syncing all `step_*.pt` can use many
+GB over a full run. (The training script's built-in automatic upload below
+uploads every step checkpoint at each `checkpoint_every` step.)
 
 ### Automatic upload from the training script (optional, off by default)
 
@@ -561,6 +561,8 @@ train:
   it just wrote to `<hf_repo_id>/<run_name>/`:
   - `last.pt` and `config.json` on every save;
   - `best.pt` when validation improves;
+  - `metrics.jsonl` on every save, flushed first so the uploaded log includes
+    the latest training/eval records and events;
   - `step_<step>.pt` at each `checkpoint_every` step.
 - It uses `HF_TOKEN` from the environment (or a stored `hf auth login`). The
   Dataset repo must already exist; create it once with `hf_sync.py init`.
@@ -691,6 +693,28 @@ for name in ("modern_reasoning_tokenizer.json",
 
 HF's large-file backend handles the ~190 MB / ~610 MB checkpoint files; the
 limitation is upload bandwidth and free-tier storage, not git's 100 MB cap.
+
+## Metrics logging
+
+Every rank-0 training run appends durable records to
+`<output_dir>/<run_name>/metrics.jsonl` (one JSON object per line, flushed after
+each record and preserved across `--resume`). Records include `step`, `type`,
+UTC `timestamp`, and scalar metrics for:
+
+- training: total objective loss, CE, final-step CE/PPL, LR and scale, grad norm,
+  tokens seen/supervised, per-depth step losses, recursive `y_rms`, ponder and
+  expected depth, EMA update statistics, throughput/step timing, and
+  accelerator/host memory;
+- validation: raw and EMA aggregate metrics, per-depth losses/PPL and `y_rms`,
+  ponder/expected depth, eval time and tokens/sec;
+- lifecycle events: run start/end and full config, resume/init checkpoint,
+  skipped steps, best-checkpoint selection, HF upload status, and generation
+  failure/sample text.
+
+W&B (`--wandb-mode online`) receives the same scalar metrics live plus the run
+config; at finish it also attaches `metrics.jsonl` as a W&B artifact. Local JSONL
+logging still works if W&B is disabled, not installed, or fails. Logging or
+upload failures are warnings and never abort training.
 
 ## Resuming across Colab/Kaggle session limits
 
