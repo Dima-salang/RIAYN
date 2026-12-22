@@ -40,10 +40,18 @@ model:
 
 train:
   phase: pretrain
-  lr: 0.0003
-  min_lr_ratio: 0.1
-  warmup_ratio: 0.05
-  steps: 4800
+  lr: 0.0003  # float > 0; peak LR unchanged from cosine runs
+  min_lr_ratio: 0.01  # float in [0, 1]; WSD floor (old cosine value: 0.1)
+  warmup_ratio: 0.05  # float in [0, 1]; ignored if warmup_steps_override is set
+  warmup_steps_override: null  # int >= 1 or null; overrides warmup_ratio
+  steps: 4800  # int > 0; total optimizer steps
+  schedule: wsd  # cosine | wsd
+  decay_ratio: 0.2  # float in (0, 1]; WSD cooldown fraction of steps (ignored by cosine)
+  decay_start_step: null  # int in [warmup_steps, steps - 1] or null; overrides decay_ratio
+  decay_shape: 1-sqrt  # linear | cosine | 1-sqrt
+  ema: true  # true | false
+  ema_decay: 0.995  # float in [0, 1); time constant = 1/(1-decay)
+  ema_start_step: 0  # int >= 0; EMA updates on steps > this value
   log_every: 50
   eval_every: 200
   checkpoint_every: 200
@@ -60,13 +68,14 @@ train:
   adam_eps: 0.00000001
   label_smoothing: 0.0
   z_loss: 0.0
-  early_stop_patience: 0
+  early_stop_patience: 0  # int >= 0; must be 0 with schedule=wsd
   resume: false
   reset_optimizer: false
   hf_upload: true
   hf_repo_id: lgputs/RIAYN
   hf_repo_type: model
 
+checkpoint_weights: auto  # auto | raw | ema; weights read by eval/mine/--init-checkpoint (resume is always raw)
 wandb_project: looped-depth-lm
 wandb_mode: disabled
 wandb_run_id: null
