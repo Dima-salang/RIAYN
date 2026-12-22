@@ -78,6 +78,13 @@ Mathematical conventions
   head vector.
 * RMSNorm (Zhang & Sennrich, 2019): ``x / sqrt(mean(x^2) + eps) * g``,
   computed in float32 and returned in the input dtype.
+* QK norm (``model.qk_norm``; Henry et al., 2020; Dehghani et al., 2023),
+  in the per-head RMSNorm form used by Qwen3: ``q' = RoPE(N_q(q))`` and
+  ``k' = RoPE(N_k(k))``, where ``N(u) = g * u / sqrt(mean(u^2) + eps)`` over
+  the ``Dh`` channels of one head.  Since ``||u / rms(u)||_2 <= sqrt(Dh)``,
+  every logit obeys ``|q'.k'| / sqrt(Dh) <= max_i |g_q,i g_k,i| sqrt(Dh)``.
+  The norm precedes RoPE because ``g`` is per channel: rotating afterwards
+  keeps ``q'.k'`` a function of relative position only.
 * SwiGLU (Shazeer, 2020): ``W3( SiLU(W1 x) * (W2 x) )`` with
   ``d_ff = ceil((8/3) d_model / multiple_of) * multiple_of``, which keeps the
   parameter count close to a 4d classical FFN.
@@ -281,6 +288,11 @@ class ModelConfig(BaseModel):
     rope_theta: float = Field(default=10000.0, gt=0.0)
     tie_embeddings: bool = True
     attention_type: Literal["gqa", "mha"] = "gqa"
+    # RMSNorm on every query and key head vector, before RoPE.  Each block gets
+    # one gain of size head_dim for q and one for k, shared across heads and
+    # across every reuse of the block.  Off by default, which leaves the
+    # computation and the state_dict of existing checkpoints unchanged.
+    qk_norm: bool = False
     residual_init_scale: float | None = Field(default=None, gt=0.0)
     # Loss regularizers live on the model because the model computes its own
     # deep-supervision loss.  ``ExperimentConfig`` mirrors TrainConfig values
@@ -373,7 +385,8 @@ class ModelConfig(BaseModel):
         d, hd, kv = self.d_model, self.head_dim, self.n_kv_head
         attn = d * d + 2 * d * kv * hd + d * d  # q, k, v, o
         ffn = 3 * d * self.d_ff
-        block = attn + ffn + 2 * d  # two RMSNorm gains
+        qk = 2 * hd if self.qk_norm else 0  # q and k RMSNorm gains
+        block = attn + ffn + 2 * d + qk  # plus two pre-norm RMSNorm gains
         embed = self.vocab_size * d
         head = 0 if self.tie_embeddings else self.vocab_size * d
         # RecursiveLM adds two RMSNorm gains (input and recurrent state).
@@ -1102,6 +1115,8 @@ class Attention(nn.Module):
 
     Shapes: input ``[B, L, D]``; queries ``[B, H, L, Dh]``; keys/values
     ``[B, H_kv, L, Dh]``.  SDPA applies the ``1/sqrt(Dh)`` scale internally.
+    With ``qk_norm`` the head vectors have unit RMS (L2 norm ``sqrt(Dh)``, not
+    1) before their gains, so that scale is still the right one.
     """
 
     def __init__(self, cfg: ModelConfig):
@@ -1117,6 +1132,9 @@ class Attention(nn.Module):
         self.k_proj = nn.Linear(cfg.d_model, self.n_kv_head * self.head_dim, bias=False)
         self.v_proj = nn.Linear(cfg.d_model, self.n_kv_head * self.head_dim, bias=False)
         self.o_proj = nn.Linear(self.n_head * self.head_dim, cfg.d_model, bias=False)
+        # nn.Identity has no parameters, so qk_norm=False adds no state.
+        self.q_norm = RMSNorm(self.head_dim) if cfg.qk_norm else nn.Identity()
+        self.k_norm = RMSNorm(self.head_dim) if cfg.qk_norm else nn.Identity()
 
     def forward(
         self,
@@ -1133,8 +1151,10 @@ class Attention(nn.Module):
         k = self.k_proj(x).view(b, seq, self.n_kv_head, self.head_dim)
         v = self.v_proj(x).view(b, seq, self.n_kv_head, self.head_dim)
 
-        q = apply_rope(q, cos, sin).transpose(1, 2)
-        k = apply_rope(k, cos, sin).transpose(1, 2)
+        # Normalize, then rotate (see the module docstring).  Both norms act on
+        # one token at a time, so cached keys never need to be renormalized.
+        q = apply_rope(self.q_norm(q), cos, sin).transpose(1, 2)
+        k = apply_rope(self.k_norm(k), cos, sin).transpose(1, 2)
         v = v.transpose(1, 2)
 
         past_len = 0
@@ -5161,6 +5181,119 @@ def run_self_tests() -> int:
         assert best_validation_score({"val_loss": 1.0, "val_ema_loss": nan}) == (1.0, "raw")
         assert best_validation_score({"val_loss": nan, "val_ema_loss": 1.0}) == (1.0, "ema")
 
+    def _qk_model(arch: str) -> BaseLM:
+        model = build_model(
+            _tiny_config(arch).model_copy(update={"qk_norm": True}), pad_token_id=0
+        )
+        # Non-uniform gains: with all-ones gains several ordering bugs are invisible.
+        with torch.no_grad():
+            for name, param in model.named_parameters():
+                if "q_norm" in name or "k_norm" in name:
+                    param.uniform_(0.5, 2.0)
+        return model
+
+    def test_qk_norm_math() -> None:
+        torch.manual_seed(1)
+        cfg = _tiny_config("vanilla").model_copy(update={"qk_norm": True})
+        attn = _qk_model("vanilla").blocks[0].attn.eval()
+        b, seq, dh, h = 2, 7, cfg.head_dim, cfg.n_head
+        x = 50.0 * torch.randn(b, seq, cfg.d_model)
+        cos, sin = precompute_rope(dh, 64, cfg.rope_theta)
+        c, s = cos[:seq].unsqueeze(0), sin[:seq].unsqueeze(0)
+
+        # Independent reference: explicit normalization, softmax, and GQA.
+        def norm(u: torch.Tensor, gain: torch.Tensor) -> torch.Tensor:
+            return gain * u / (u.pow(2).mean(-1, keepdim=True) + 1e-5).sqrt()
+
+        with torch.no_grad():
+            q = attn.q_proj(x).view(b, seq, h, dh)
+            k = attn.k_proj(x).view(b, seq, cfg.n_kv_head, dh)
+            v = attn.v_proj(x).view(b, seq, cfg.n_kv_head, dh).transpose(1, 2)
+            q = apply_rope(norm(q, attn.q_norm.weight), c, s).transpose(1, 2)
+            k = apply_rope(norm(k, attn.k_norm.weight), c, s).transpose(1, 2)
+            k, v = repeat_kv(k, attn.n_rep), repeat_kv(v, attn.n_rep)
+            scores = q @ k.transpose(-1, -2) / math.sqrt(dh)
+            bound = (attn.q_norm.weight * attn.k_norm.weight).abs().max() * math.sqrt(dh)
+            assert scores.abs().max() <= bound * (1 + 1e-5), "logit bound violated"
+            future = torch.ones(seq, seq, dtype=torch.bool).triu(1)
+            probs = scores.masked_fill(future, float("-inf")).softmax(-1)
+            expected = attn.o_proj((probs @ v).transpose(1, 2).reshape(b, seq, -1))
+            got = attn(x, c, s)
+            assert torch.allclose(got, expected, atol=1e-5), "attention != reference"
+
+            # Scale invariance (exact up to eps).
+            u = torch.randn(3, dh)
+            assert torch.allclose(attn.q_norm(u), attn.q_norm(37.0 * u), atol=1e-4)
+
+            # Shifting both positions equally must leave q'.k' unchanged.
+            u, w = torch.randn(1, 1, 1, dh), torch.randn(1, 1, 1, dh)
+
+            def score(m: int, n: int) -> torch.Tensor:
+                a = apply_rope(attn.q_norm(u), cos[m][None, None], sin[m][None, None])
+                z = apply_rope(attn.k_norm(w), cos[n][None, None], sin[n][None, None])
+                return (a * z).sum()
+
+            assert torch.allclose(score(9, 4), score(29, 24), atol=1e-4), (
+                "QK norm broke the relative-position property of RoPE"
+            )
+
+    def test_qk_norm_models() -> None:
+        for arch in ("vanilla", "simplelooped", "recursive"):
+            torch.manual_seed(2)
+            model = _qk_model(arch).eval()
+            x = torch.randint(1, 128, (1, 12))
+            changed = x.clone()
+            changed[:, 8:] = torch.randint(1, 128, (1, 4))
+            with torch.no_grad():
+                full = model(x).logits
+                other = model(changed).logits
+                assert torch.allclose(full[:, :8], other[:, :8], atol=1e-5), (
+                    f"{arch}: future tokens changed past logits"
+                )
+                cache = KVCache()
+                model(x[:, :8], attention_mask=torch.ones(1, 8),
+                      use_cache=True, cache=cache)
+                for t in range(8, 12):
+                    step = model(
+                        x[:, t:t + 1], attention_mask=torch.ones(1, t + 1),
+                        position_ids=torch.tensor([[t]]), use_cache=True, cache=cache,
+                    ).logits
+                    assert torch.allclose(step[:, -1], full[:, t], atol=1e-4), (
+                        f"{arch}: cache/full mismatch at position {t}"
+                    )
+            model.train()
+            model(x, targets=torch.randint(1, 128, (1, 12))).loss.backward()
+            gains = [p for n, p in model.named_parameters()
+                     if "q_norm" in n or "k_norm" in n]
+            assert len(gains) == 2 * model.config.n_layer
+            for p in gains:
+                assert p.grad is not None and torch.isfinite(p.grad).all()
+                assert p.grad.abs().sum() > 0, f"{arch}: dead QK gain"
+
+    def test_qk_norm_config() -> None:
+        for arch in ("vanilla", "simplelooped", "recursive"):
+            cfg = _tiny_config(arch)
+            on = cfg.model_copy(update={"qk_norm": True})
+            torch.manual_seed(3)
+            plain = build_model(cfg, pad_token_id=0)
+            torch.manual_seed(3)
+            normed = build_model(on, pad_token_id=0)
+            a, b = plain.state_dict(), normed.state_dict()
+            extra = set(b) - set(a)
+            assert set(a) <= set(b) and len(extra) == 2 * cfg.n_layer
+            assert all(b[n].shape == (cfg.head_dim,) for n in extra)
+            # Same seed gives identical shared weights: a paired ablation.
+            assert all(torch.equal(a[n], b[n]) for n in a)
+            for c, m in ((cfg, plain), (on, normed)):
+                assert c.param_estimate == count_parameters(m)[0], f"{arch}: count"
+            for target, state in ((plain, b), (normed, a)):
+                try:
+                    load_state_strict(target, state, "qk-norm mismatch")
+                except RuntimeError:
+                    pass
+                else:
+                    raise AssertionError(f"{arch}: mismatched qk_norm loaded")
+
     check("RoPE preserves norms", test_rope)
     check("causal attention ignores the future", test_causal)
     check("KV cache equals full forward", test_cache)
@@ -5189,10 +5322,13 @@ def run_self_tests() -> int:
     check("WSD schedule values and validation", test_wsd_schedule)
     check("EMA equals its closed form and restores weights", test_ema_closed_form)
     check("EMA checkpoint and best-score selection", test_ema_checkpoint_selection)
+    check("QK norm matches a reference, is bounded, keeps RoPE", test_qk_norm_math)
+    check("QK norm: causality, KV cache, gradients", test_qk_norm_models)
+    check("QK norm: parameters, seeds, checkpoint mismatch", test_qk_norm_config)
 
     if failures:
         raise AssertionError(f"Self-tests failed: {failures}")
-    LOGGER.info("All %d self-tests passed", 28)
+    LOGGER.info("All %d self-tests passed", 31)
     return 0
 
 
@@ -5753,7 +5889,7 @@ def load_state_strict(model: nn.Module, state: dict[str, torch.Tensor], source: 
     if unexpected:
         raise RuntimeError(
             f"{source} contains weights this model does not use: {unexpected[:8]}. "
-            "Check arch/d_model/n_layer/tie_embeddings."
+            "Check arch/d_model/n_layer/tie_embeddings/qk_norm."
         )
 
 
@@ -5851,6 +5987,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             if saved.get("model"):
                 saved_model = ModelConfig.model_validate(saved["model"])
                 if args.config is None:
+                    # The saved model config replaces cfg.model below; do not
+                    # let that silently discard an explicit --[no-]qk-norm.
+                    requested = dict(getattr(args, "config_overrides", None) or [])
+                    wanted = requested.get("model.qk_norm", saved_model.qk_norm)
+                    if wanted != saved_model.qk_norm:
+                        raise ValueError(
+                            f"qk_norm={wanted} was requested but --init-checkpoint "
+                            f"was trained with qk_norm={saved_model.qk_norm}. QK "
+                            "norm changes the attention function; use the same "
+                            "setting or pretrain again."
+                        )
                     saved_model = saved_model.model_copy(update={
                         "max_seq_len": max(saved_model.max_seq_len, cfg.data.seq_len)
                     })
@@ -5860,6 +6007,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     structural = (
                         "arch", "d_model", "n_head", "n_kv_head", "n_layer",
                         "multiple_of", "tie_embeddings", "attention_type",
+                        "qk_norm",
                     )
                     mismatch = {
                         f: (getattr(cfg.model, f), getattr(saved_model, f))
