@@ -245,6 +245,9 @@ class DataConfig(BaseModel):
     tokenizer_batch_size: int = Field(default=64, ge=1)
     shuffle_buffer: int = Field(default=500, ge=1)
     val_batches: int = Field(default=20, ge=1)
+    # Optional fixed seed for the validation stream, independent of train.seed.
+    # None keeps the historical behavior (validation follows train.seed).
+    val_seed: int | None = Field(default=None, ge=0)
     holdout_permille: int = Field(default=10, ge=0, le=500)
     drop_last: bool = True
     pin_memory: bool = True
@@ -2717,6 +2720,7 @@ def build_dataloaders(
     # large shuffle buffer only makes each holdout worker scan (buffer_size /
     # val_batches) times more of the stream before producing the first batch.
     val_shuffle_buffer = 1
+    val_seed = cfg.train.seed if data.val_seed is None else data.val_seed
 
     if cfg.train.phase == "pretrain":
         train_ds = TokenMixture(
@@ -2728,7 +2732,7 @@ def build_dataloaders(
             decontam_ngram=data.decontaminate_ngram,
         )
         val_ds = TokenMixture(
-            text_specs, tokenizer, data.seq_len, val_shuffle_buffer, cfg.train.seed,
+            text_specs, tokenizer, data.seq_len, val_shuffle_buffer, val_seed,
             split="train", holdout=True, holdout_permille=data.holdout_permille,
             rank=rank, world_size=world_size,
             tokenizer_batch_size=data.tokenizer_batch_size,
@@ -2745,7 +2749,7 @@ def build_dataloaders(
             decontam_ngram=data.decontaminate_ngram,
         )
         val_ds = ChatSFTMixture(
-            chat_specs, tokenizer, data.seq_len, val_shuffle_buffer, cfg.train.seed,
+            chat_specs, tokenizer, data.seq_len, val_shuffle_buffer, val_seed,
             split="train", holdout=True, holdout_permille=data.holdout_permille,
             rank=rank, world_size=world_size,
             decontam_blocklist=decontam_blocklist,
@@ -2760,7 +2764,7 @@ def build_dataloaders(
     # short one-time holdout scan multiplies memory, duplicates scans of
     # single-shard sources, and has no throughput benefit.
     val_data = data.model_copy(update={"num_workers": 0, "prefetch_factor": None})
-    val_loader = make_loader(val_ds, val_data, collate, cfg.train.seed + 17, False, pin)
+    val_loader = make_loader(val_ds, val_data, collate, val_seed + 17, False, pin)
     val_batches = build_val_batches(val_loader, data.val_batches)
     LOGGER.info(
         "Data ready: seq_len=%d, batch=%d, grad_accum=%d, train_workers=%d, "
