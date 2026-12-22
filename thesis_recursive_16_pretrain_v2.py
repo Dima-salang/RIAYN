@@ -282,7 +282,9 @@ class ModelConfig(BaseModel):
     use_act: bool = False
     act_tau: float = Field(default=0.01, ge=0.0)
     # ``deep_supervision`` is ignored when use_act=True: ACT per-token halting
-    # weights define the depth mixture instead.
+    # weights define the depth mixture instead.  "last" trains on the final
+    # outer step only; it then skips the LM head at earlier depths and, together
+    # with ``truncate_recurrence``, runs earlier steps without a graph.
     deep_supervision: Literal["uniform", "last", "decay"] = "uniform"
     truncate_recurrence: bool = False
     gradient_checkpointing: bool = False
@@ -691,20 +693,47 @@ def set_rng_state(state: dict[str, Any]) -> None:
         torch.cuda.set_rng_state_all(state["cuda"])
 
 
-def estimate_training_flops(cfg: ModelConfig, tokens: int) -> float:
-    """Approximate training FLOPs: 6 * N_eff * tokens (Kaplan et al., 2020).
+def training_pass_plan(cfg: ModelConfig) -> dict[str, int]:
+    """Block applications and LM-head applications in one training step.
 
-    ``N_eff`` counts block parameters once per application, so a looped model
-    is charged for the compute it actually performs, not for its unique
-    parameter count alone.  Attention's quadratic term is reported separately
-    by ``compute_report`` because it depends on sequence length.
+    ``fwd_apps``: block applications in the forward pass (always all of them).
+    ``bwd_apps``: block applications that are backpropagated.  ``heads``:
+    LM-head (V x d) applications, forward and backward.  For the recursive
+    model with last-only supervision, only the final depth has a head, and with
+    truncated recurrence only the final outer step has a backward pass.
+    """
+    apps = cfg.block_applications
+    if cfg.arch != "recursive":
+        return {"fwd_apps": apps, "bwd_apps": apps, "heads": 1}
+    per_step = cfg.n_layer * (cfg.max_z_steps + 1)
+    if cfg.deep_supervision == "last" and not cfg.use_act:
+        bwd = per_step if cfg.truncate_recurrence else apps
+        return {"fwd_apps": apps, "bwd_apps": bwd, "heads": 1}
+    return {"fwd_apps": apps, "bwd_apps": apps, "heads": cfg.max_y_steps}
+
+
+def estimate_training_flops(cfg: ModelConfig, tokens: int) -> float:
+    """Approximate training FLOPs per the 6N rule, adjusted for what runs.
+
+    Forward costs 2 FLOPs per parameter-application; backward costs 4.  Block
+    parameters are charged once per application, the LM head once per
+    supervised depth, and the backward pass only for applications that are
+    actually backpropagated (see ``training_pass_plan``).  Gradient
+    checkpointing re-runs the backpropagated applications' forward.  For
+    vanilla and simple-looped models this reduces to ``6 * N_eff * tokens``
+    (Kaplan et al., 2020).  Attention's quadratic term is not included because
+    it depends on sequence length.
     """
     d, hd, kv = cfg.d_model, cfg.head_dim, cfg.n_kv_head
     attn = d * d + 2 * d * kv * hd + d * d
     ffn = 3 * d * cfg.d_ff
     block = attn + ffn + 2 * d
-    n_eff = block * cfg.block_applications + cfg.vocab_size * d
-    return 6.0 * n_eff * tokens
+    plan = training_pass_plan(cfg)
+    head = cfg.vocab_size * d * plan["heads"]
+    forward = 2.0 * (block * plan["fwd_apps"] + head)
+    backward = 4.0 * (block * plan["bwd_apps"] + head)
+    recompute = 2.0 * block * plan["bwd_apps"] if cfg.gradient_checkpointing else 0.0
+    return (forward + backward + recompute) * tokens
 
 
 def print_compute_report(cfg: ModelConfig) -> None:
@@ -713,10 +742,13 @@ def print_compute_report(cfg: ModelConfig) -> None:
     apps = cfg.block_applications
     tokens = 1
     flops_per_token = estimate_training_flops(cfg, tokens)
+    plan = training_pass_plan(cfg)
     cache_mb = cfg.kv_cache_bytes(cfg.max_seq_len, 1) / (1024**2)
     LOGGER.info("architecture        : %s", cfg.arch)
     LOGGER.info("unique blocks       : %d", cfg.unique_blocks)
     LOGGER.info("block applications  : %d per token", apps)
+    LOGGER.info("backpropagated apps : %d  |  LM-head applications: %d",
+                plan["bwd_apps"], plan["heads"])
     LOGGER.info("parameters (approx) : %s", fmt_int(params))
     LOGGER.info("training FLOPs/token: %s", fmt_int(flops_per_token))
     LOGGER.info("KV cache @ len %d  : %.1f MiB per sequence", cfg.max_seq_len, cache_mb)
@@ -1177,76 +1209,98 @@ def deep_supervision_loss(
     * ``decay``: exponentially decaying weights favouring later depths.
     * ``token_weights``: per-token ACT halting weights; overrides ``mode``.
 
-    Diagnostics always expose the unweighted per-depth losses and the
-    final-depth CE.  The final-depth CE is the quantity used for perplexity;
-    ``exp(mean over depths)`` is not a distribution's perplexity.
+    The weights are host-side floats.  A depth whose weight is exactly zero is
+    NOT part of the objective: it is scored under ``no_grad`` on detached
+    logits for diagnostics only.  The earlier implementation multiplied such
+    depths by a zero tensor, which (a) kept their whole graph alive and ran its
+    backward pass on zero gradients, and (b) turned an inf/NaN loss at an
+    ignored depth into a NaN total and NaN gradients (0 * inf = NaN).
+
+    Diagnostics expose the unweighted per-depth *plain* NLL (no label smoothing
+    or z-loss) for every depth supplied, and the final-depth NLL, which is the
+    quantity used for perplexity.  ``exp(mean over depths)`` is not a
+    distribution's perplexity.
     """
+    if mode not in ("uniform", "last", "decay"):
+        raise ValueError(f"Unknown deep-supervision mode: {mode!r}")
+    depth = len(step_logits)
+    if depth == 0:
+        raise ValueError("deep_supervision_loss needs at least one depth")
     b, seq, vocab = step_logits[0].shape
     valid = (targets != ignore_index).to(torch.float32)
     if loss_mask is not None:
         valid = valid * loss_mask.to(torch.float32)
     n_valid = valid.sum().clamp(min=1.0)
 
-    plain_ce_list: list[torch.Tensor] = []
-    train_ce_list: list[torch.Tensor] = []
-    regularized = label_smoothing > 0.0 or z_loss > 0.0
-    for logits in step_logits:
-        flat_logits = logits.reshape(-1, vocab)
-        flat_targets = targets.reshape(-1)
-        plain_ce = F.cross_entropy(
-            flat_logits, flat_targets, ignore_index=ignore_index,
-            reduction="none", label_smoothing=0.0,
-        ).view(b, seq)
-        plain_ce_list.append(plain_ce)
-        if regularized:
-            ce = F.cross_entropy(
-                flat_logits, flat_targets, ignore_index=ignore_index,
-                reduction="none", label_smoothing=label_smoothing,
-            ).view(b, seq)
-            if z_loss > 0.0:
-                log_z = torch.logsumexp(logits.float(), dim=-1)
-                ce = ce + z_loss * log_z.pow(2)
-            train_ce_list.append(ce)
-        else:
-            train_ce_list.append(plain_ce)
+    weights: list[float] | None
+    if token_weights is not None:
+        weights = None  # ACT: every depth is trained, weighted per token
+    elif mode == "last":
+        weights = [0.0] * (depth - 1) + [1.0]
+    elif mode == "decay":
+        raw = [0.5 ** (depth - 1 - i) for i in range(depth)]
+        weights = [r / sum(raw) for r in raw]
+    else:
+        weights = [1.0 / depth] * depth
+    trained = [True] * depth if weights is None else [w > 0.0 for w in weights]
 
-    train_step_losses = torch.stack([(ce * valid).sum() / n_valid for ce in train_ce_list])
-    plain_step_losses = torch.stack(
-        [(ce * valid).sum() / n_valid for ce in plain_ce_list]
-    ).detach()
+    regularized = label_smoothing > 0.0 or z_loss > 0.0
+    flat_targets = targets.reshape(-1)
+    train_ce: dict[int, torch.Tensor] = {}
+    plain_step_list: list[torch.Tensor] = []
+    plain_ce = None
+    for i, logits in enumerate(step_logits):
+        flat_logits = logits.reshape(-1, vocab)
+        if regularized or not trained[i]:
+            # Plain NLL for diagnostics never needs a graph.
+            with torch.no_grad():
+                plain_ce = F.cross_entropy(
+                    flat_logits.detach(), flat_targets, ignore_index=ignore_index,
+                    reduction="none", label_smoothing=0.0,
+                ).view(b, seq)
+        if trained[i]:
+            if regularized:
+                ce = F.cross_entropy(
+                    flat_logits, flat_targets, ignore_index=ignore_index,
+                    reduction="none", label_smoothing=label_smoothing,
+                ).view(b, seq)
+                if z_loss > 0.0:
+                    log_z = torch.logsumexp(logits.float(), dim=-1)
+                    ce = ce + z_loss * log_z.pow(2)
+            else:
+                ce = F.cross_entropy(
+                    flat_logits, flat_targets, ignore_index=ignore_index,
+                    reduction="none", label_smoothing=0.0,
+                ).view(b, seq)
+                plain_ce = ce.detach()
+            train_ce[i] = ce
+        plain_step_list.append((plain_ce * valid).sum() / n_valid)
+    plain_step_losses = torch.stack(plain_step_list).detach()
 
     if token_weights is not None:
         cce = sum(
-            ((ce * w * valid).sum() for ce, w in zip(train_ce_list, token_weights)),
+            ((train_ce[i] * w * valid).sum() for i, w in enumerate(token_weights)),
             start=torch.zeros((), device=targets.device),
         ) / n_valid
         total = cce + (ponder if ponder is not None else 0.0)
     else:
-        depth = len(step_logits)
-        if mode == "last":
-            weights = torch.zeros(depth, device=targets.device)
-            weights[-1] = 1.0
-        elif mode == "decay":
-            weights = torch.tensor(
-                [0.5 ** (depth - 1 - i) for i in range(depth)], device=targets.device
-            )
-            weights = weights / weights.sum()
-        else:
-            weights = torch.full((depth,), 1.0 / depth, device=targets.device)
-        cce = (weights * train_step_losses).sum()
+        idx = [i for i in range(depth) if trained[i]]
+        train_losses = torch.stack([(train_ce[i] * valid).sum() / n_valid for i in idx])
+        w = torch.tensor([weights[i] for i in idx], dtype=torch.float32,
+                         device=targets.device)
+        cce = (w * train_losses).sum()
         total = cce
 
-    final_plain = plain_ce_list[-1]
     diagnostics = {
         "cce": cce.detach(),
         # Diagnostics and validation/perplexity are always unsmoothed NLL;
         # label smoothing and z-loss only enter the training objective above.
         "final_cce": plain_step_losses[-1],
-        "final_cce_sum": (final_plain * valid).sum().detach(),
+        "final_cce_sum": (plain_ce * valid).sum().detach(),
         "cce_sum": (cce * n_valid).detach(),
         "n_valid": n_valid.detach(),
         "step_losses": plain_step_losses,
-        "mean_steps": float(mean_steps if mean_steps is not None else len(step_logits)),
+        "mean_steps": float(mean_steps if mean_steps is not None else depth),
     }
     return total, diagnostics
 
@@ -1543,6 +1597,14 @@ class RecursiveLM(BaseLM):
     does not solve a fixed point; see the module docstring.
     """
 
+    # With ``deep_supervision="last"`` only the final outer step is in the loss.
+    # Training then skips the LM head at earlier depths and, with
+    # ``truncate_recurrence``, runs the earlier steps under no_grad (no graph, no
+    # backward).  Both are exact: the loss and every parameter gradient are
+    # identical to the full computation.  Set False to reproduce the full
+    # compute path (used by the self-tests as the reference).
+    fast_last_step: bool = True
+
     def __init__(self, cfg: ModelConfig, pad_token_id: int):
         super().__init__(cfg, pad_token_id)
         self.blocks = nn.ModuleList([TransformerBlock(cfg) for _ in range(cfg.n_layer)])
@@ -1593,7 +1655,20 @@ class RecursiveLM(BaseLM):
                 valid = valid * loss_mask.to(torch.float32)
             ponder = torch.zeros((), device=input_ids.device)
 
-        for step in range(cfg.max_y_steps):
+        steps = cfg.max_y_steps
+        # A backward pass will follow only when gradients are enabled in train mode.
+        # Evaluation keeps every depth so per-depth NLL diagnostics stay available.
+        training_like = self.training and torch.is_grad_enabled()
+        last_only = (
+            self.fast_last_step and training_like and targets is not None
+            and cfg.deep_supervision == "last" and not cfg.use_act
+        )
+        # First outer step whose computation must be recorded for backward.  With
+        # last-only supervision and truncated recurrence, earlier steps cannot
+        # receive gradient at all (their state is detached), so they run no_grad.
+        graph_from = steps - 1 if (last_only and cfg.truncate_recurrence) else 0
+
+        for step in range(steps):
             # Truncated BPTT: each outer step is independent in the backward
             # graph, but all forward states still propagate.  This is a
             # memory/compute trade-off, not a different forward function.
@@ -1601,23 +1676,29 @@ class RecursiveLM(BaseLM):
                 y = y.detach()
                 z = z.detach()
 
-            for inner in range(cfg.max_z_steps):
-                z = self._apply_blocks(
-                    z, y + x, cos, sin, attention_mask, cache,
-                    ("y", step, "z", inner), use_cache,
+            graph_ctx = contextlib.nullcontext() if step >= graph_from else torch.no_grad()
+            with graph_ctx:
+                for inner in range(cfg.max_z_steps):
+                    z = self._apply_blocks(
+                        z, y + x, cos, sin, attention_mask, cache,
+                        ("y", step, "z", inner), use_cache,
+                    )
+                y = self._apply_blocks(
+                    y, z, cos, sin, attention_mask, cache,
+                    ("y", step, "z", cfg.max_z_steps), use_cache,
                 )
-            y = self._apply_blocks(
-                y, z, cos, sin, attention_mask, cache,
-                ("y", step, "z", cfg.max_z_steps), use_cache,
-            )
             if targets is not None:
                 y_rms.append(y.float().pow(2).mean().sqrt().detach())
 
-            # Training needs every depth for deep supervision; ACT inference
-            # needs them for the halting mixture.  Plain inference only needs
-            # the final depth, so avoid materializing T large logit tensors.
-            normed = self.norm_out(y)
-            if targets is not None or cfg.use_act:
+            # Training needs every supervised depth; ACT inference needs them
+            # all for the halting mixture.  Plain inference and last-only
+            # training need just the final depth, so the (V x d) LM head and
+            # the logits tensor are skipped at every other depth.
+            needs_logits = (targets is not None or cfg.use_act) and (
+                not last_only or step == steps - 1
+            )
+            normed = self.norm_out(y) if (needs_logits or self.halt_head is not None) else None
+            if needs_logits:
                 step_logits.append(self._logits(normed))
 
             if self.halt_head is not None:
@@ -4259,6 +4340,136 @@ def run_self_tests() -> int:
         assert torch.allclose(d0["final_cce"], d1["final_cce"], atol=1e-6)
         assert not torch.allclose(loss0, loss1)
 
+    def _last_step_pair(truncate: bool, **update: Any) -> tuple[RecursiveLM, RecursiveLM]:
+        """A last-only-supervised recursive model and an identical reference
+        that runs the full computation (all heads, all graphs)."""
+        cfg = _tiny_config("recursive").model_copy(update={
+            "vocab_size": 512, "max_seq_len": 64, "max_y_steps": 3, "max_z_steps": 2,
+            "deep_supervision": "last", "truncate_recurrence": truncate, **update,
+        })
+        torch.manual_seed(0)
+        fast = build_model(cfg, pad_token_id=0).train()
+        ref = build_model(cfg, pad_token_id=0).train()
+        ref.load_state_dict(fast.state_dict())
+        ref.fast_last_step = False
+        return fast, ref
+
+    def _loss_and_grads(model: RecursiveLM, x: torch.Tensor, targets: torch.Tensor,
+                        mask: torch.Tensor) -> tuple[ModelOutput, dict[str, torch.Tensor]]:
+        model.zero_grad(set_to_none=True)
+        out = model(x, targets=targets, loss_mask=mask)
+        out.loss.backward()
+        grads = {k: p.grad.detach().clone()
+                 for k, p in model.named_parameters() if p.grad is not None}
+        return out, grads
+
+    def test_last_step_matches_full_compute() -> None:
+        torch.manual_seed(1)
+        x = torch.randint(1, 512, (3, 16))
+        targets = torch.randint(1, 512, (3, 16))
+        mask = (torch.rand(3, 16) > 0.3).float()
+        for truncate in (False, True):
+            for ls, z in ((0.0, 0.0), (0.1, 1e-3)):
+                fast, ref = _last_step_pair(truncate, label_smoothing=ls, z_loss=z)
+                out_f, grads_f = _loss_and_grads(fast, x, targets, mask)
+                out_r, grads_r = _loss_and_grads(ref, x, targets, mask)
+                tag = f"truncate={truncate} ls={ls} z={z}"
+                assert torch.allclose(out_f.loss, out_r.loss, atol=1e-6), tag
+                assert torch.allclose(out_f.diagnostics["final_cce"],
+                                      out_r.diagnostics["final_cce"], atol=1e-6), tag
+                assert grads_f.keys() == grads_r.keys(), tag
+                for name in grads_f:
+                    assert torch.allclose(grads_f[name], grads_r[name], atol=1e-6, rtol=1e-4), \
+                        f"{tag}: gradient mismatch in {name}"
+                assert out_f.diagnostics["step_losses"].numel() == 1, tag
+                assert out_r.diagnostics["step_losses"].numel() == 3, tag
+        # The loss itself equals the masked mean CE of the final depth alone.
+        torch.manual_seed(2)
+        logits = [torch.randn(2, 5, 11, requires_grad=True) for _ in range(3)]
+        tgt = torch.randint(0, 11, (2, 5))
+        loss, _ = deep_supervision_loss(logits, tgt, None, -100, mode="last")
+        expected = F.cross_entropy(logits[-1].detach().reshape(-1, 11), tgt.reshape(-1))
+        assert torch.allclose(loss.detach(), expected, atol=1e-6)
+        loss.backward()
+        assert logits[0].grad is None and logits[1].grad is None
+
+    def test_last_step_saves_compute() -> None:
+        """Compare against supervising every depth, which has the cost profile
+        the original "last" mode actually had (all heads, all backward passes)."""
+        from torch.utils.flop_counter import FlopCounterMode
+
+        torch.manual_seed(1)
+        x = torch.randint(1, 512, (3, 16))
+        targets = torch.randint(1, 512, (3, 16))
+        for truncate in (False, True):
+            last, _ = _last_step_pair(truncate)
+            full_cfg = last.config.model_copy(update={"deep_supervision": "uniform"})
+            full = build_model(full_cfg, pad_token_id=0).train()
+            full.load_state_dict(last.state_dict())
+            calls = {"last": 0, "full": 0}
+            flops: dict[str, float] = {}
+            saved: dict[str, int] = {}
+            for key, model in (("full", full), ("last", last)):
+                inner = model._logits
+
+                def counted(h: torch.Tensor, inner: Any = inner, key: str = key) -> torch.Tensor:
+                    calls[key] += 1
+                    return inner(h)
+
+                model._logits = counted  # type: ignore[method-assign]
+                model.zero_grad(set_to_none=True)
+                total = [0]
+
+                def pack(t: torch.Tensor, total: list[int] = total) -> torch.Tensor:
+                    total[0] += t.numel() * t.element_size()
+                    return t
+
+                with FlopCounterMode(display=False) as counter:
+                    with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
+                        out = model(x, targets=targets)
+                    out.loss.backward()
+                flops[key] = float(counter.get_total_flops())
+                saved[key] = total[0]
+            tag = f"truncate={truncate}"
+            assert calls["last"] == 1 and calls["full"] == 3, f"{tag}: head calls {calls}"
+            assert flops["last"] < flops["full"], tag
+            # The analytic plan (training_pass_plan) must predict the measured saving.
+            predicted = estimate_training_flops(last.config, 1) / estimate_training_flops(
+                full_cfg, 1
+            )
+            measured = flops["last"] / flops["full"]
+            assert abs(measured - predicted) < 0.03, \
+                f"{tag}: measured {measured:.3f} vs plan {predicted:.3f}"
+            if truncate:
+                assert measured < 0.7, f"{tag}: expected a large saving, got {measured:.3f}"
+                assert saved["last"] < 0.5 * saved["full"], f"{tag}: activations {saved}"
+
+    def test_zero_weight_depth_cannot_poison() -> None:
+        good = torch.randn(2, 4, 11, requires_grad=True)
+        bad = torch.randn(2, 4, 11)
+        bad[0, 0, 0] = float("inf")  # e.g. an fp16 overflow at an unsupervised depth
+        bad.requires_grad_(True)
+        tgt = torch.randint(0, 11, (2, 4))
+        loss, _ = deep_supervision_loss([bad, good], tgt, None, -100, mode="last")
+        assert torch.isfinite(loss), "an ignored depth must not affect the objective"
+        loss.backward()
+        assert torch.isfinite(good.grad).all() and bad.grad is None
+
+    def test_eval_keeps_depth_diagnostics() -> None:
+        torch.manual_seed(1)
+        x = torch.randint(1, 512, (2, 16))
+        targets = torch.randint(1, 512, (2, 16))
+        fast, ref = _last_step_pair(True)
+        fast.eval()
+        ref.eval()
+        with torch.no_grad():
+            out = fast(x, targets=targets)
+            assert out.diagnostics["step_losses"].numel() == 3  # all depths scored in eval
+            assert torch.allclose(out.diagnostics["step_losses"][-1], out.diagnostics["final_cce"])
+            assert torch.equal(fast(x).logits, ref(x).logits)  # inference path unchanged
+        fast.train()
+        assert fast(x, targets=targets).diagnostics["step_losses"].numel() == 1
+
     def test_doc_bucket_and_decontam() -> None:
         a = {"role": "user", "content": "hello world", "x": 1}
         b = {"x": 1, "content": "hello world", "role": "user"}
@@ -4591,6 +4802,10 @@ def run_self_tests() -> int:
     check("McNemar exact and continuity-corrected tests", test_mcnemar)
     check("recursive state RMS stays bounded", test_recursion_stability)
     check("NLL diagnostics ignore smoothing/z-loss", test_pure_nll_diagnostics)
+    check("last-step supervision equals full compute (loss, gradients)", test_last_step_matches_full_compute)
+    check("last-step supervision saves FLOPs and activations", test_last_step_saves_compute)
+    check("an ignored depth cannot poison the loss", test_zero_weight_depth_cannot_poison)
+    check("eval keeps per-depth diagnostics", test_eval_keeps_depth_diagnostics)
     check("content holdout and n-gram decontamination", test_doc_bucket_and_decontam)
     check("evaluation coverage accounting", test_eval_accounting)
     check("repetition penalty is per-row", test_repetition_penalty_rows)
@@ -4603,7 +4818,7 @@ def run_self_tests() -> int:
 
     if failures:
         raise AssertionError(f"Self-tests failed: {failures}")
-    LOGGER.info("All %d self-tests passed", 21)
+    LOGGER.info("All %d self-tests passed", 25)
     return 0
 
 
@@ -4846,7 +5061,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         path="model.deep_supervision",
         choices=["uniform", "last", "decay"],
         help="recursive training objective across outer steps: uniform (mean over "
-             "depths), last (final-step loss only), or decay (later depths weighted more)",
+             "depths), last (final-step loss only; skips the LM head at earlier "
+             "depths and, with --truncate-recurrence, their backward pass), or decay "
+             "(later depths weighted more)",
     )
     trunc_group = p.add_mutually_exclusive_group()
     trunc_group.add_argument(
