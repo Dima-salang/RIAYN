@@ -1,0 +1,92 @@
+# Gate 4 SFT LR sweep point: r96, lr=0.0002, seed 1026.
+# Initializes raw weights from runs/main_r96_s1026/last.pt.
+# LR status: SFT SWEEP POINT (tuning run; not for reportable SFT runs); hf_upload=false.
+# Shared validation stream: data.val_seed=2024 for every arm and seed.
+
+run_name: sft_lr_r96_lr2e-4_s1026
+output_dir: runs
+tokenizer_path: modern_reasoning_tokenizer.json
+init_checkpoint: runs/main_r96_s1026/last.pt
+data:
+  seq_len: 512
+  batch_size: 4
+  grad_accum: 8
+  num_workers: 2
+  prefetch_factor: 2
+  shuffle_buffer: 500
+  val_batches: 50
+  val_seed: 2024
+  holdout_permille: 10
+  decontaminate: true
+  decontaminate_ngram: 13
+  decontaminate_benchmarks:
+  - gsm8k
+  - copa
+  - boolq
+  - ruletaker
+  drop_last: true
+  pin_memory: true
+model:
+  arch: recursive
+  vocab_size: 16384
+  d_model: 384
+  n_head: 6
+  n_kv_head: 2
+  n_layer: 6
+  max_seq_len: 512
+  multiple_of: 128
+  dropout: 0.0
+  attention_dropout: 0.0
+  tie_embeddings: true
+  attention_type: gqa
+  qk_norm: true
+  max_y_steps: 4
+  max_z_steps: 3
+  use_act: false
+  deep_supervision: last
+  truncate_recurrence: true
+  gradient_checkpointing: false
+train:
+  phase: sft
+  lr: 0.0002
+  min_lr_ratio: 0.01
+  warmup_ratio: 0.05
+  warmup_steps_override: null
+  steps: 2000
+  schedule: wsd
+  decay_ratio: 0.2
+  decay_start_step: null
+  decay_shape: 1-sqrt
+  ema: true
+  ema_decay: 0.99
+  ema_start_step: 0
+  log_every: 20
+  eval_every: 200
+  checkpoint_every: 200
+  keep_last_n: 3
+  seed: 1026
+  precision: fp16
+  compile: false
+  deterministic: false
+  tf32: true
+  grad_clip: 1.0
+  weight_decay: 0.1
+  beta1: 0.9
+  beta2: 0.95
+  adam_eps: 1.0e-08
+  label_smoothing: 0.0
+  z_loss: 0.0
+  early_stop_patience: 0
+  resume: false
+  reset_optimizer: false
+  hf_upload: false
+  hf_repo_id: lgputs/RIAYN
+  hf_repo_type: model
+checkpoint_weights: raw
+wandb_project: looped-depth-lm
+wandb_mode: disabled
+wandb_run_id: null
+wandb_resume: false
+eval_limit: null
+save_predictions: true
+eval_temperature: 0.0

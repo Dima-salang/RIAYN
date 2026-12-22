@@ -1,0 +1,87 @@
+# Phase 1 LR sweep point: v16, lr=0.0004, seed 1026.
+# LR status: SWEEP POINT (tuning run; not for confirmatory contrasts).
+# 1600 steps, 52.4M tokens, d=256. hf_upload=false for sweeps.
+# Run with hf_upload off and wandb_mode disabled (pass --wandb-mode online for live logs).
+# Shared validation stream: data.val_seed=2024 for every arm and seed.
+
+run_name: pilot_lr_v16_lr4e-4_s1026
+output_dir: runs
+tokenizer_path: modern_reasoning_tokenizer.json
+data:
+  seq_len: 512
+  batch_size: 4
+  grad_accum: 16
+  num_workers: 2
+  prefetch_factor: 2
+  shuffle_buffer: 500
+  val_batches: 20
+  val_seed: 2024
+  holdout_permille: 10
+  decontaminate: true
+  decontaminate_ngram: 13
+  decontaminate_benchmarks:
+  - gsm8k
+  - copa
+  - boolq
+  - ruletaker
+  drop_last: true
+  pin_memory: true
+model:
+  arch: vanilla
+  vocab_size: 16384
+  d_model: 256
+  n_head: 4
+  n_kv_head: 2
+  n_layer: 16
+  max_seq_len: 512
+  multiple_of: 128
+  dropout: 0.0
+  attention_dropout: 0.0
+  tie_embeddings: true
+  attention_type: gqa
+  qk_norm: true
+  gradient_checkpointing: false
+train:
+  phase: pretrain
+  lr: 0.0004
+  min_lr_ratio: 0.01
+  warmup_ratio: 0.05
+  warmup_steps_override: null
+  steps: 1600
+  schedule: wsd
+  decay_ratio: 0.2
+  decay_start_step: null
+  decay_shape: 1-sqrt
+  ema: true
+  ema_decay: 0.99
+  ema_start_step: 0
+  log_every: 25
+  eval_every: 100
+  checkpoint_every: 200
+  keep_last_n: 3
+  seed: 1026
+  precision: fp16
+  compile: false
+  deterministic: false
+  tf32: true
+  grad_clip: 1.0
+  weight_decay: 0.1
+  beta1: 0.9
+  beta2: 0.95
+  adam_eps: 1.0e-08
+  label_smoothing: 0.0
+  z_loss: 0.0
+  early_stop_patience: 0
+  resume: false
+  reset_optimizer: false
+  hf_upload: false
+  hf_repo_id: lgputs/RIAYN
+  hf_repo_type: model
+checkpoint_weights: raw
+wandb_project: looped-depth-lm
+wandb_mode: disabled
+wandb_run_id: null
+wandb_resume: false
+eval_limit: null
+save_predictions: true
+eval_temperature: 0.0
