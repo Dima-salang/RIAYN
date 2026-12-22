@@ -88,10 +88,24 @@ Mathematical conventions
   correct because the query is the newest token and all cached keys are in
   its past.  For chunked prefill with a non-empty cache, an explicit
   bottom-right-aligned mask is built.
-* AdamW (Loshchilov & Hutter, 2019) with linear warmup and cosine decay to
-  ``min_lr_ratio * lr`` (Vaswani et al., 2017; SGDR, Loshchilov & Hutter,
-  2017).  Weight decay is applied to matrix weights only, never to
+* AdamW (Loshchilov & Hutter, 2019) with linear warmup, then one of two
+  schedules.  Weight decay is applied to matrix weights only, never to
   embeddings, norms, or biases.
+* ``schedule=cosine`` (default): cosine decay towards ``min_lr_ratio * lr``
+  (SGDR, Loshchilov & Hutter, 2017).
+* ``schedule=wsd``: warmup-stable-decay (Zhai et al., 2022; Hu et al., 2024).
+  With ``W`` warmup steps, ``N`` total steps, decay start ``S`` and optimizer
+  update ``k = 1..N``, the LR multiplier is ``k/W`` for ``k <= W``, ``1`` for
+  ``W < k <= S``, and ``r + (1 - r) h(p)`` afterwards, where
+  ``p = (k - S)/(N - S)``, ``r = min_lr_ratio`` and ``h(p)`` is ``1 - p``
+  (linear), ``(1 + cos(pi p))/2`` (cosine) or ``1 - sqrt(p)`` (1-sqrt;
+  Hagele et al., 2024).  Update ``N`` therefore runs at exactly ``r * lr``.
+* ``ema=true``: debiased exponential moving average of the parameters,
+  ``a_t = a_{t-1} + (theta_t - a_{t-1}) / Z_t`` with ``Z_t = beta Z_{t-1} + 1``
+  and ``Z_0 = 0``.  This equals the normalized geometric average of
+  ``theta_1..theta_t``; the random initialization carries no weight.  Raw and
+  averaged weights are both validated and ``best.pt`` records the winner
+  (Polyak & Juditsky, 1992, for iterate averaging).
 
 Compute accounting
 ------------------
@@ -399,6 +413,19 @@ class TrainConfig(BaseModel):
     min_lr_ratio: float = Field(default=0.2, ge=0.0, le=1.0)
     warmup_ratio: float = Field(default=0.05, ge=0.0, le=1.0)
     steps: int = Field(default=50_000, gt=0)
+    # Absolute warmup length; overrides warmup_ratio.  Needed to extend a WSD
+    # run without the warmup growing with ``steps``.
+    warmup_steps_override: int | None = Field(default=None, ge=1)
+    schedule: Literal["cosine", "wsd"] = "cosine"
+    # WSD only.  The cooldown is the last ``decay_ratio`` of ``steps`` unless
+    # ``decay_start_step`` gives the last full-LR step explicitly.
+    decay_ratio: float = Field(default=0.2, gt=0.0, le=1.0)
+    decay_start_step: int | None = Field(default=None, ge=1)
+    decay_shape: Literal["linear", "cosine", "1-sqrt"] = "1-sqrt"
+    # Exponential moving average of the weights (works with either schedule).
+    ema: bool = False
+    ema_decay: float = Field(default=0.999, ge=0.0, lt=1.0)
+    ema_start_step: int = Field(default=0, ge=0)
     epochs: int = Field(default=1, gt=0)
     log_every: int = Field(default=50, gt=0)
     eval_every: int = Field(default=500, gt=0)
@@ -432,13 +459,41 @@ class TrainConfig(BaseModel):
     @classmethod
     def _drop_derived(cls, data: Any) -> Any:
         if isinstance(data, dict):
-            return {k: v for k, v in data.items() if k not in {"warmup_steps", "min_lr"}}
+            derived = {"warmup_steps", "min_lr", "decay_start"}
+            return {k: v for k, v in data.items() if k not in derived}
         return data
+
+    @model_validator(mode="after")
+    def _validate_schedule(self) -> "TrainConfig":
+        if self.schedule != "wsd":
+            return self
+        if not self.warmup_steps <= self.decay_start < self.steps:
+            raise ValueError(
+                "schedule='wsd' requires warmup_steps <= decay_start < steps, got "
+                f"warmup_steps={self.warmup_steps}, decay_start={self.decay_start}, "
+                f"steps={self.steps}"
+            )
+        if self.early_stop_patience > 0:
+            raise ValueError(
+                "early_stop_patience must be 0 with schedule='wsd': stopping on a "
+                "stable-phase plateau would skip the cooldown"
+            )
+        return self
 
     @computed_field
     @property
     def warmup_steps(self) -> int:
+        if self.warmup_steps_override is not None:
+            return self.warmup_steps_override
         return max(1, int(self.warmup_ratio * self.steps))
+
+    @computed_field
+    @property
+    def decay_start(self) -> int:
+        """Last optimizer step at full LR under WSD (unused by cosine)."""
+        if self.decay_start_step is not None:
+            return self.decay_start_step
+        return self.steps - max(1, round(self.decay_ratio * self.steps))
 
     @computed_field
     @property
@@ -490,6 +545,10 @@ class ExperimentConfig(BaseModel):
     tokenizer_eos_token: str | None = None
     tokenizer_pad_token: str | None = None
     init_checkpoint: str | None = None
+    # Which weights eval/mine/--init-checkpoint read.  "auto" follows the
+    # checkpoint's record (best.pt marks "ema" when the average validated
+    # better).  --resume always continues from the raw training weights.
+    checkpoint_weights: Literal["auto", "raw", "ema"] = "auto"
     data: DataConfig = Field(default_factory=DataConfig)
     model: ModelConfig = Field(default_factory=ModelConfig)
     train: TrainConfig = Field(default_factory=TrainConfig)
@@ -3580,6 +3639,121 @@ class Logger:
             self.run = None
 
 
+def lr_scale(train: TrainConfig, step: int) -> float:
+    """LR multiplier for the update that follows ``step`` completed updates.
+
+    This is the ``LambdaLR`` convention: ``step`` is 0 for the first update.
+    See the module docstring for the formulas in 1-based update indices.
+    """
+    if step < train.warmup_steps:
+        return (step + 1) / train.warmup_steps
+    floor = train.min_lr_ratio
+    if train.schedule == "wsd":
+        if step < train.decay_start:
+            return 1.0
+        p = min(1.0, (step + 1 - train.decay_start) / (train.steps - train.decay_start))
+        if train.decay_shape == "linear":
+            shape = 1.0 - p
+        elif train.decay_shape == "cosine":
+            shape = 0.5 * (1.0 + math.cos(math.pi * p))
+        else:  # "1-sqrt"
+            shape = 1.0 - math.sqrt(p)
+    else:
+        progress = min(1.0, (step - train.warmup_steps) / max(1, train.steps - train.warmup_steps))
+        shape = 0.5 * (1.0 + math.cos(math.pi * progress))
+    return floor + (1.0 - floor) * shape
+
+
+class WeightEMA:
+    """Debiased exponential moving average of a model's parameters.
+
+    ``weight_sum`` (``Z_t``) is stored rather than recomputed as
+    ``(1 - beta**t) / (1 - beta)``, so the average stays correctly normalized
+    if ``decay`` is changed on resume.  ``model`` must be unwrapped.  Every
+    DDP rank holds an identical copy because the parameters are identical.
+    """
+
+    def __init__(self, model: nn.Module, decay: float):
+        if not 0.0 <= decay < 1.0:
+            raise ValueError("EMA decay must be in [0, 1)")
+        self.decay = float(decay)
+        self.weight_sum = 0.0
+        self.num_updates = 0
+        # Placeholder values: the first update has weight 1 and replaces them.
+        self.shadow = {name: p.detach().clone() for name, p in model.named_parameters()}
+
+    @torch.no_grad()
+    def update(self, model: nn.Module) -> None:
+        self.weight_sum = self.decay * self.weight_sum + 1.0
+        self.num_updates += 1
+        weight = 1.0 / self.weight_sum
+        for name, param in model.named_parameters():
+            self.shadow[name].lerp_(param.detach(), weight)
+
+    @contextlib.contextmanager
+    def applied_to(self, model: nn.Module) -> Iterator[None]:
+        """Temporarily load the average into ``model``; always restores."""
+        if self.num_updates == 0:
+            raise RuntimeError("EMA has no updates yet")
+        params = dict(model.named_parameters())
+        backup = {name: p.detach().clone() for name, p in params.items()}
+        try:
+            with torch.no_grad():
+                for name, param in params.items():
+                    param.copy_(self.shadow[name])
+            yield
+        finally:
+            with torch.no_grad():
+                for name, param in params.items():
+                    param.copy_(backup[name])
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "decay": self.decay, "weight_sum": self.weight_sum,
+            "num_updates": self.num_updates, "shadow": self.shadow,
+        }
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        shadow = state["shadow"]
+        if set(shadow) != set(self.shadow) or any(
+            shadow[name].shape != value.shape for name, value in self.shadow.items()
+        ):
+            raise ValueError("EMA parameter names or shapes do not match the model")
+        for name, value in self.shadow.items():
+            value.copy_(shadow[name])
+        if float(state["decay"]) != self.decay:
+            LOGGER.warning("EMA decay changed from %g to %g", state["decay"], self.decay)
+        self.weight_sum = float(state["weight_sum"])
+        self.num_updates = int(state["num_updates"])
+
+
+def select_checkpoint_weights(
+    payload: dict[str, Any], state: dict[str, torch.Tensor], choice: str
+) -> dict[str, torch.Tensor]:
+    """Return ``state``, with EMA parameters substituted when selected."""
+    if choice == "auto":
+        choice = payload.get("selected_weights", "raw")
+    if choice == "raw":
+        return state
+    ema = payload.get("ema")
+    if not ema or int(ema.get("num_updates", 0)) == 0:
+        raise ValueError("EMA weights requested but the checkpoint has none")
+    unknown = set(ema["shadow"]) - set(state)
+    if unknown:
+        raise ValueError(f"EMA entries missing from the model state: {sorted(unknown)[:4]}")
+    LOGGER.info("Using EMA weights (decay %g, %d updates)", ema["decay"], ema["num_updates"])
+    return {**state, **ema["shadow"]}
+
+
+def best_validation_score(metrics: dict[str, float]) -> tuple[float, str]:
+    """Lower of the raw and EMA validation losses; ties and NaN EMA go to raw."""
+    raw = metrics["val_loss"]
+    ema = metrics.get("val_ema_loss", float("nan"))
+    if math.isfinite(ema) and not raw <= ema:
+        return ema, "ema"
+    return raw, "raw"
+
+
 class Trainer:
     """One training loop for all phases and architectures.
 
@@ -3587,6 +3761,8 @@ class Trainer:
     training budgets are specified.  ``grad_accum`` microbatches produce one
     optimizer step; the loss is divided by ``grad_accum`` before backward.
     """
+
+    ema: WeightEMA | None = None
 
     def __init__(
         self, model: nn.Module, tokenizer: Any, cfg: ExperimentConfig,
@@ -3611,6 +3787,37 @@ class Trainer:
         self.optimizer = self._build_optimizer()
         self.scheduler = self._build_scheduler()
         self.scaler = make_grad_scaler(device, cfg.train.precision)
+        if cfg.train.ema:
+            self.ema = WeightEMA(self.raw_model, cfg.train.ema_decay)
+        self._log_schedule()
+
+    def _log_schedule(self) -> None:
+        train = self.cfg.train
+        if train.schedule == "wsd":
+            LOGGER.info(
+                "WSD: warmup 1-%d, full LR through step %d, %s cooldown %d-%d "
+                "to %g x lr",
+                train.warmup_steps, train.decay_start, train.decay_shape,
+                train.decay_start + 1, train.steps, train.min_lr_ratio,
+            )
+            if train.min_lr_ratio > 0.1:
+                LOGGER.warning(
+                    "WSD cooldown stops at %g x lr; cooldowns normally end near 0 "
+                    "(e.g. --min-lr-ratio 0.01)", train.min_lr_ratio,
+                )
+        if not train.ema:
+            return
+        window = 1.0 / (1.0 - train.ema_decay)
+        start = max(train.ema_start_step, train.decay_start if train.schedule == "wsd" else 0)
+        if train.ema_start_step >= train.steps:
+            LOGGER.warning("ema_start_step >= steps: the EMA will never be updated")
+        elif window > train.steps - start:
+            LOGGER.warning(
+                "EMA time constant 1/(1-decay)=%.0f exceeds the %d-step %s; the "
+                "average will retain much older, noisier weights",
+                window, train.steps - start,
+                "cooldown" if train.schedule == "wsd" else "averaging span",
+            )
 
     # ---- construction ----
 
@@ -3642,16 +3849,54 @@ class Trainer:
         return torch.optim.AdamW(groups, **kwargs)
 
     def _build_scheduler(self) -> torch.optim.lr_scheduler.LambdaLR:
+        return torch.optim.lr_scheduler.LambdaLR(
+            self.optimizer, functools.partial(lr_scale, self.cfg.train)
+        )
+
+    def _sync_lr_to_schedule(self) -> None:
+        """Recompute the next LR from the current config after a resume.
+
+        The optimizer and scheduler states carry the LR computed by the run
+        that saved them.  If the decay point or horizon changed (branching a
+        WSD cooldown), that value would be used for one update.  With an
+        unchanged config this is a no-op.
+        """
+        scale = lr_scale(self.cfg.train, self.scheduler.last_epoch)
+        lrs = [base * scale for base in self.scheduler.base_lrs]
+        for group, lr in zip(self.optimizer.param_groups, lrs):
+            group["lr"] = lr
+        self.scheduler._last_lr = lrs
+
+    def _check_resume_schedule(self, saved: dict[str, Any], step: int) -> None:
+        """Reject resume settings that would make the LR jump unintentionally."""
         train = self.cfg.train
-
-        def scale(step: int) -> float:
-            if step < train.warmup_steps:
-                return (step + 1) / train.warmup_steps
-            progress = min(1.0, (step - train.warmup_steps) / max(1, train.steps - train.warmup_steps))
-            cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
-            return train.min_lr_ratio + (1.0 - train.min_lr_ratio) * cosine
-
-        return torch.optim.lr_scheduler.LambdaLR(self.optimizer, scale)
+        if saved.get("schedule", "cosine") != train.schedule:
+            LOGGER.warning(
+                "Resuming with schedule=%s but the checkpoint used %s",
+                train.schedule, saved.get("schedule", "cosine"),
+            )
+        if saved.get("ema") and not train.ema:
+            LOGGER.warning(
+                "The checkpoint has an EMA but train.ema=false; it will be dropped "
+                "from new checkpoints (pass --ema to keep it)"
+            )
+        if train.schedule != "wsd":
+            return
+        old_warmup = saved.get("warmup_steps")
+        if old_warmup not in (None, train.warmup_steps) and step < train.warmup_steps:
+            raise ValueError(
+                f"Resuming at step {step} would (re-)enter a {train.warmup_steps}-step "
+                f"warmup; the checkpoint used {old_warmup}. Pass "
+                f"--warmup-steps-override {old_warmup}."
+            )
+        if (saved.get("schedule") == "wsd"
+                and saved.get("decay_start") != train.decay_start
+                and train.decay_start < step):
+            raise ValueError(
+                f"decay_start={train.decay_start} is before the resumed step {step}, "
+                "which would jump into the middle of a cooldown. Pass "
+                f"--decay-start-step {step} or later."
+            )
 
     # ---- checkpointing ----
 
@@ -3704,7 +3949,10 @@ class Trainer:
             repo_type=train.hf_repo_type,
         )
 
-    def save(self, step: int, epoch: int = 0, is_best: bool = False) -> None:
+    def save(
+        self, step: int, epoch: int = 0, is_best: bool = False,
+        best_weights: str = "raw",
+    ) -> None:
         if self.rank != 0:
             return
         out = Path(self.cfg.output_dir) / self.cfg.run_name
@@ -3720,12 +3968,21 @@ class Trainer:
             "config": self.cfg.to_dict(),
             "rng": get_rng_state(),
             "tokenizer_sha256": sha256_file(self.cfg.tokenizer_path),
+            # "model" is always the raw training weights, so resume is exact.
+            "selected_weights": "raw",
         }
+        if self.ema is not None:
+            payload["ema"] = self.ema.state_dict()
         written = ["last.pt", "config.json"]
         atomic_torch_save(payload, out / "last.pt")
         if is_best:
-            atomic_torch_save(payload, out / "best.pt")
+            atomic_torch_save({**payload, "selected_weights": best_weights}, out / "best.pt")
             written.append("best.pt")
+        train = self.cfg.train
+        if train.schedule == "wsd" and step == train.decay_start:
+            # Branch point for other horizons; exempt from step_*.pt rotation.
+            atomic_torch_save(payload, out / "stable_end.pt")
+            written.append("stable_end.pt")
         if step % self.cfg.train.checkpoint_every == 0:
             step_file = f"step_{step:07d}.pt"
             atomic_torch_save(payload, out / step_file)
@@ -3749,6 +4006,11 @@ class Trainer:
             ) from exc
 
         state = ckpt.get("model", ckpt.get("model_state_dict", ckpt))
+        if reset_optimizer:  # weight initialization, not continuation
+            state = select_checkpoint_weights(ckpt, state, self.cfg.checkpoint_weights)
+        else:
+            saved_train = ckpt.get("config", {}).get("train", {})
+            self._check_resume_schedule(saved_train, int(ckpt.get("step", 0)))
         state = self._strip_prefixes(dict(state))
         state = self._resize_embeddings(state)
         load_state_strict(self.raw_model, state, path)
@@ -3763,6 +4025,16 @@ class Trainer:
                 self.scheduler.load_state_dict(ckpt["scheduler"])
             except ValueError as exc:
                 LOGGER.warning("Scheduler state mismatch (%s); starting fresh", exc)
+            else:
+                self._sync_lr_to_schedule()
+        if not reset_optimizer and self.ema is not None:
+            if "ema" in ckpt:
+                try:
+                    self.ema.load_state_dict(ckpt["ema"])
+                except ValueError as exc:
+                    LOGGER.warning("EMA state mismatch (%s); starting fresh", exc)
+            else:
+                LOGGER.warning("Checkpoint has no EMA state; starting the average now")
         if not reset_optimizer and "scaler" in ckpt:
             try:
                 self.scaler.load_state_dict(ckpt["scaler"])
@@ -3788,8 +4060,39 @@ class Trainer:
             for k, v in batch.items() if isinstance(v, torch.Tensor)
         }
 
-    @torch.no_grad()
     def evaluate(self) -> dict[str, float]:
+        """Validate the raw weights and, once it exists, the EMA."""
+        metrics = self._evaluate_current_weights()
+        if self.ema is not None and self.ema.num_updates > 0:
+            with self.ema.applied_to(self.raw_model):
+                averaged = self._evaluate_current_weights()
+            metrics.update(
+                val_ema_loss=averaged["val_loss"],
+                val_ema_deep_cce=averaged["val_deep_cce"],
+                val_ema_ppl=averaged["val_ppl"],
+            )
+        return metrics
+
+    def _evaluate_and_checkpoint(self, epoch: int) -> None:
+        metrics = self.evaluate()
+        self.history.append(metrics)
+        self.logger.log(metrics, self.step)
+        LOGGER.info(
+            "eval %d | val_loss %.4f | val_ppl %.1f | tokens %.0f",
+            self.step, metrics["val_loss"], metrics["val_ppl"], metrics["val_tokens"],
+        )
+        if "val_ema_loss" in metrics:
+            LOGGER.info(
+                "eval %d | ema val_loss %.4f | ema val_ppl %.1f",
+                self.step, metrics["val_ema_loss"], metrics["val_ema_ppl"],
+            )
+        score, weights = best_validation_score(metrics)
+        if score < self.best_val:
+            self.best_val = score
+            self.save(self.step, epoch, is_best=True, best_weights=weights)
+
+    @torch.no_grad()
+    def _evaluate_current_weights(self) -> dict[str, float]:
         was_training = self.model.training
         self.model.eval()
         final_sum = 0.0
@@ -4017,17 +4320,20 @@ class Trainer:
                     raise RuntimeError("Ten non-finite updates; aborting")
                 continue
 
+            lr_used = self.optimizer.param_groups[0]["lr"]
             self.scaler.step(self.optimizer)
             self.scaler.update()
             self.optimizer.zero_grad(set_to_none=True)
             self.scheduler.step()
             self.step += 1
+            if self.ema is not None and self.step > train.ema_start_step:
+                self.ema.update(self.raw_model)
             self.bad_steps = 0
             attempts = 0
             pbar.update(1)
 
             if self.step % train.log_every == 0 or self.step == 1:
-                lr = self.scheduler.get_last_lr()[0]
+                lr = lr_used  # the LR of the update just taken
                 tokens = self.step * accum * self.cfg.data.batch_size * self.cfg.data.seq_len * self.world_size
                 metrics = {
                     "train/loss": run_loss / max(run_loss_n, 1.0),
@@ -4056,24 +4362,18 @@ class Trainer:
                 run_step_losses.clear()
 
             if self.step % train.eval_every == 0:
-                metrics = self.evaluate()
-                self.history.append(metrics)
-                self.logger.log(metrics, self.step)
-                LOGGER.info(
-                    "eval %d | val_loss %.4f | val_ppl %.1f | tokens %.0f",
-                    self.step, metrics["val_loss"], metrics["val_ppl"], metrics["val_tokens"],
-                )
-                improved = metrics["val_loss"] < self.best_val
-                if improved:
-                    self.best_val = metrics["val_loss"]
-                    self.save(self.step, epoch, is_best=True)
+                self._evaluate_and_checkpoint(epoch)
                 self._log_generation(self.step)
 
-            if self.step % train.checkpoint_every == 0:
+            at_branch_point = train.schedule == "wsd" and self.step == train.decay_start
+            if self.step % train.checkpoint_every == 0 or at_branch_point:
                 self.save(self.step, epoch)
 
             if train.early_stop_patience > 0 and self.history:
-                recent = [m["val_loss"] for m in self.history[-train.early_stop_patience:]]
+                recent = [
+                    best_validation_score(m)[0]
+                    for m in self.history[-train.early_stop_patience:]
+                ]
                 if len(recent) >= train.early_stop_patience and all(
                     v > self.best_val for v in recent
                 ):
@@ -4081,6 +4381,11 @@ class Trainer:
                     break
 
         pbar.close()
+        # The fully cooled-down (or averaged) final weights must be scored even
+        # when the last step is not a multiple of eval_every.
+        if ((train.ema or train.schedule == "wsd") and self.step > 0
+                and self.step % train.eval_every != 0):
+            self._evaluate_and_checkpoint(epoch)
         self.save(self.step, epoch)
         return {"best_val": self.best_val, "steps": float(self.step)}
 
@@ -4790,6 +5095,72 @@ def run_self_tests() -> int:
             assert "best.pt" in seen[-1][1]
             assert "step_0000003.pt" not in seen[-1][1]
 
+    def test_wsd_schedule() -> None:
+        base = dict(steps=100, warmup_ratio=0.1, min_lr_ratio=0.01, schedule="wsd")
+        for shape, mid in (("linear", 0.5), ("cosine", 0.5), ("1-sqrt", 1 - math.sqrt(0.5))):
+            t = TrainConfig(decay_shape=shape, **base)
+            assert t.warmup_steps == 10 and t.decay_start == 80
+            lrs = [lr_scale(t, k - 1) for k in range(1, 101)]  # update k = 1..N
+            assert lrs[0] == 0.1 and all(v == 1.0 for v in lrs[9:80])
+            assert lrs[80] < 1.0 and all(a > b for a, b in zip(lrs[80:], lrs[81:]))
+            assert math.isclose(lrs[89], 0.01 + 0.99 * mid, rel_tol=1e-12)  # p = 1/2
+            assert math.isclose(lrs[99], 0.01, rel_tol=1e-12)
+            assert math.isclose(lr_scale(t, 100), 0.01, rel_tol=1e-12)  # clamped
+        # Cosine must be unchanged by this feature.
+        c = TrainConfig(steps=100, warmup_ratio=0.1, min_lr_ratio=0.2)
+        for k in range(10, 101):
+            want = 0.2 + 0.8 * 0.5 * (1 + math.cos(math.pi * (k - 10) / 90))
+            assert math.isclose(lr_scale(c, k), want, rel_tol=1e-12)
+        assert TrainConfig.model_validate(t.model_dump()) == t  # derived keys reload
+        for bad in (dict(decay_ratio=0.95), dict(decay_start_step=100),
+                    dict(early_stop_patience=2)):
+            try:
+                TrainConfig(**base, **bad)
+            except ValueError:
+                continue
+            raise AssertionError(f"invalid WSD config accepted: {bad}")
+
+    def test_ema_closed_form() -> None:
+        for beta in (0.0, 0.5, 0.999):
+            model = nn.Linear(3, 2).double()
+            ema = WeightEMA(model, beta)
+            history: list[torch.Tensor] = []
+            for _ in range(20):
+                with torch.no_grad():
+                    model.weight.copy_(torch.randn(2, 3))
+                ema.update(model)
+                history.append(model.weight.detach().clone())
+            coeffs = [beta ** (len(history) - 1 - i) for i in range(len(history))]
+            want = sum(c * h for c, h in zip(coeffs, history)) / sum(coeffs)
+            assert torch.allclose(ema.shadow["weight"], want, rtol=0, atol=1e-12)
+        live = model.weight.detach().clone()
+        try:
+            with ema.applied_to(model):
+                assert torch.equal(model.weight, ema.shadow["weight"])
+                raise KeyError("simulated evaluation failure")
+        except KeyError:
+            pass
+        assert torch.equal(model.weight, live), "raw weights were not restored"
+
+    def test_ema_checkpoint_selection() -> None:
+        raw = {"w": torch.zeros(2)}
+        payload = {"selected_weights": "ema", "ema": {
+            "decay": 0.9, "num_updates": 3, "shadow": {"w": torch.ones(2)}}}
+        assert torch.equal(select_checkpoint_weights(payload, raw, "auto")["w"], torch.ones(2))
+        assert select_checkpoint_weights(payload, raw, "raw") is raw
+        assert select_checkpoint_weights({}, raw, "auto") is raw  # old checkpoints
+        try:
+            select_checkpoint_weights({}, raw, "ema")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("missing EMA was not reported")
+        nan = float("nan")
+        assert best_validation_score({"val_loss": 2.0, "val_ema_loss": 1.0}) == (1.0, "ema")
+        assert best_validation_score({"val_loss": 1.0, "val_ema_loss": 1.0}) == (1.0, "raw")
+        assert best_validation_score({"val_loss": 1.0, "val_ema_loss": nan}) == (1.0, "raw")
+        assert best_validation_score({"val_loss": nan, "val_ema_loss": 1.0}) == (1.0, "ema")
+
     check("RoPE preserves norms", test_rope)
     check("causal attention ignores the future", test_causal)
     check("KV cache equals full forward", test_cache)
@@ -4815,10 +5186,13 @@ def run_self_tests() -> int:
     check("every config field and YAML key has a CLI flag", test_all_config_fields_have_cli_flags)
     check("W&B run id and resume config", test_wandb_resume_config)
     check("optional HF checkpoint upload config and helper", test_hf_upload)
+    check("WSD schedule values and validation", test_wsd_schedule)
+    check("EMA equals its closed form and restores weights", test_ema_closed_form)
+    check("EMA checkpoint and best-score selection", test_ema_checkpoint_selection)
 
     if failures:
         raise AssertionError(f"Self-tests failed: {failures}")
-    LOGGER.info("All %d self-tests passed", 25)
+    LOGGER.info("All %d self-tests passed", 28)
     return 0
 
 
@@ -4908,6 +5282,30 @@ def run_smoke_tests() -> int:
         )
         assert int(payload["step"]) == 3, "resumed checkpoint was not saved at step 3"
         LOGGER.info("Smoke resume passed: steps=%d", int(stats["steps"]))
+
+        # WSD + EMA, with the last step deliberately off the eval cadence.
+        base = _smoke_config("pretrain", tmp)
+        train = TrainConfig.model_validate({
+            **base.train.model_dump(), "schedule": "wsd", "steps": 5,
+            "decay_start_step": 3, "eval_every": 3, "checkpoint_every": 100,
+            "min_lr_ratio": 0.0, "ema": True, "ema_decay": 0.5,
+        })
+        cfg = base.model_copy(update={"train": train, "run_name": "smoke-wsd-ema"})
+        model = build_model(cfg.model, tokenizer.pad_token_id)
+        train_loader, val_batches = build_dataloaders(
+            cfg, tokenizer, rank=0, world_size=1, smoke=True
+        )
+        logger = Logger(cfg.wandb_project, cfg.run_name, "disabled", cfg.to_dict())
+        run_training(cfg, tokenizer, model, train_loader, val_batches,
+                     torch.device("cpu"), logger)
+        out_dir = Path(tmp) / cfg.run_name
+        last = torch.load(out_dir / "last.pt", map_location="cpu", weights_only=True)
+        branch = torch.load(out_dir / "stable_end.pt", map_location="cpu", weights_only=True)
+        assert last["ema"]["num_updates"] == 5 and branch["step"] == 3
+        load_model_weights(model, out_dir / "last.pt", "ema")
+        for name, param in model.named_parameters():
+            assert torch.equal(param, last["ema"]["shadow"][name])
+        LOGGER.info("Smoke WSD+EMA passed")
     LOGGER.info("All smoke tests passed")
     return 0
 
@@ -5265,7 +5663,7 @@ def load_experiment(args: argparse.Namespace) -> ExperimentConfig:
     return cfg
 
 
-def load_model_weights(model: nn.Module, path: str | Path) -> None:
+def load_model_weights(model: nn.Module, path: str | Path, weights: str = "auto") -> None:
     """Load a checkpoint's model weights only (for eval or mining).
 
     Optimizer/scheduler state is intentionally ignored.  Vocabulary rows are
@@ -5287,6 +5685,8 @@ def load_model_weights(model: nn.Module, path: str | Path) -> None:
     state = payload.get("model", payload.get("model_state_dict", payload)) if isinstance(payload, dict) else payload
     if not isinstance(state, dict):
         raise ValueError(f"Checkpoint {path} does not contain a state dict")
+    if isinstance(payload, dict):
+        state = select_checkpoint_weights(payload, state, weights)
     state = {
         k.replace("_orig_mod.", "").replace("module.", ""): v for k, v in state.items()
     }
@@ -5569,7 +5969,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if world_size > 1:
             raise RuntimeError("mine/eval must run on a single process (not torchrun)")
         assert checkpoint is not None
-        load_model_weights(model, checkpoint)
+        load_model_weights(model, checkpoint, cfg.checkpoint_weights)
 
         if args.command == "mine":
             stats = mine_rejection_samples(model, tokenizer, cfg, device)
