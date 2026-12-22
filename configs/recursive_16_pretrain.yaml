@@ -35,6 +35,7 @@ model:
   rope_theta: 10000.0
   tie_embeddings: true
   attention_type: gqa
+  qk_norm: true  # true | false; per-head RMSNorm on Q/K before RoPE
   max_y_steps: 4
   max_z_steps: 3
   use_act: false
