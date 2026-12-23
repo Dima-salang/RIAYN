@@ -98,6 +98,9 @@ Mathematical conventions
 * AdamW (Loshchilov & Hutter, 2019) with linear warmup, then one of two
   schedules.  Weight decay is applied to matrix weights only, never to
   embeddings, norms, or biases.
+* ``optimizer=muon``: ``torch.optim.Muon`` (Jordan et al., 2024; Liu et al.,
+  2025) for hidden-layer matrices, AdamW for embeddings, LM head, halting head,
+  norms and biases.  Both share ``lr``, the schedule and ``weight_decay``.
 * ``schedule=cosine`` (default): cosine decay towards ``min_lr_ratio * lr``
   (SGDR, Loshchilov & Hutter, 2017).
 * ``schedule=wsd``: warmup-stable-decay (Zhai et al., 2022; Hu et al., 2024).
@@ -460,6 +463,16 @@ class TrainConfig(BaseModel):
     beta1: float = Field(default=0.9, ge=0.0, lt=1.0)
     beta2: float = Field(default=0.95, ge=0.0, lt=1.0)
     adam_eps: float = Field(default=1e-8, gt=0.0)
+    optimizer: Literal["adamw", "muon"] = "adamw"
+    # Used only with optimizer="muon".  "match_rms_adamw" scales each matrix's
+    # LR by 0.2*sqrt(max(shape)), so AdamW-range LRs remain a sensible start;
+    # "original" typically needs a far larger LR.
+    muon_momentum: float = Field(default=0.95, ge=0.0, lt=1.0)
+    muon_nesterov: bool = True
+    muon_ns_steps: int = Field(default=5, ge=1, lt=100)
+    muon_adjust_lr_fn: Literal[
+        "match_rms_adamw", "original", "spectral_unclamped"
+    ] = "match_rms_adamw"
     label_smoothing: float = Field(default=0.0, ge=0.0, lt=1.0)
     z_loss: float = Field(default=0.0, ge=0.0)
     early_stop_patience: int = Field(default=0, ge=0)
@@ -4028,6 +4041,93 @@ def best_validation_score(metrics: dict[str, float]) -> tuple[float, str]:
     return raw, "raw"
 
 
+class MuonAdamW(torch.optim.Optimizer):
+    """``torch.optim.Muon`` and AdamW behind one Optimizer.
+
+    The LR scheduler, GradScaler and checkpoint code see a single set of
+    ``param_groups`` and ``state``.  ``step`` lends each inner optimizer its own
+    groups; re-linking every call keeps this valid after ``load_state_dict``.
+    """
+
+    def __init__(self, muon: torch.optim.Optimizer, adamw: torch.optim.Optimizer):
+        groups = [{**g, "kind": "muon"} for g in muon.param_groups]
+        groups += [{**g, "kind": "adamw"} for g in adamw.param_groups]
+        super().__init__(groups, {})
+        self._inner = {"muon": muon, "adamw": adamw}
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+        for kind, inner in self._inner.items():
+            inner.param_groups = [g for g in self.param_groups if g["kind"] == kind]
+            inner.state = self.state
+            inner.step()
+        return loss
+
+
+# PyTorch < 2.9 has no torch.optim.Muon.  Guard the subclass so importing
+# this module still works there and _build_optimizer can raise its clear
+# version error when --optimizer muon is requested.
+if getattr(torch.optim, "Muon", None) is not None:
+    class Float32Muon(torch.optim.Muon):
+        """``torch.optim.Muon`` with Newton-Schulz in float32 instead of bfloat16.
+
+        For GPUs limited to fp16.  Hyperparameters, update rule and state keys match
+        the parent, so checkpoints are interchangeable.  float32 is used rather than
+        fp16 because small unscaled gradients can flush to zero in half precision.
+        """
+
+        @torch.no_grad()
+        def step(self, closure=None):
+            loss = None
+            if closure is not None:
+                with torch.enable_grad():
+                    loss = closure()
+            for group in self.param_groups:
+                mu = group["momentum"]
+                a, b, c = group["ns_coefficients"]
+                for p in group["params"]:
+                    if p.grad is None:
+                        continue
+                    state = self.state[p]
+                    if "momentum_buffer" not in state:
+                        state["momentum_buffer"] = torch.zeros_like(p.grad)
+                    buf = state["momentum_buffer"]
+                    buf.lerp_(p.grad, 1 - mu)
+                    x = (p.grad.lerp(buf, mu) if group["nesterov"] else buf).float()
+                    rows, cols = p.shape
+                    if rows > cols:
+                        x = x.T
+                    x = x / x.norm().clamp(min=group["eps"])
+                    for _ in range(group["ns_steps"]):
+                        gram = x @ x.T
+                        x = a * x + (b * gram + c * gram @ gram) @ x
+                    if rows > cols:
+                        x = x.T
+                    kind = group["adjust_lr_fn"]
+                    if kind == "match_rms_adamw":
+                        scale = 0.2 * math.sqrt(max(rows, cols))
+                    elif kind == "spectral_unclamped":
+                        scale = math.sqrt(rows / cols)
+                    else:  # "original"
+                        scale = math.sqrt(max(1.0, rows / cols))
+                    lr = float(group["lr"])
+                    p.mul_(1 - lr * group["weight_decay"])
+                    p.add_(x, alpha=-lr * scale)
+            return loss
+else:  # pragma: no cover - exercised only on PyTorch < 2.9
+    Float32Muon = None  # type: ignore[assignment,misc]
+
+
+def is_muon_param(name: str, param: torch.Tensor) -> bool:
+    """Hidden-layer matrices only: no embeddings, output or halting heads."""
+    excluded = ("embed", "norm", "bias", "lm_head", "halt_head")
+    return param.ndim == 2 and not any(tag in name for tag in excluded)
+
+
 class Trainer:
     """One training loop for all phases and architectures.
 
@@ -4096,31 +4196,67 @@ class Trainer:
     # ---- construction ----
 
     def _build_optimizer(self) -> torch.optim.Optimizer:
+        train = self.cfg.train
+        use_muon = train.optimizer == "muon"
+        if use_muon and getattr(torch.optim, "Muon", None) is None:
+            raise RuntimeError(
+                f"--optimizer muon needs torch.optim.Muon; torch {torch.__version__} "
+                "does not provide it. Upgrade PyTorch."
+            )
+        muon: list[nn.Parameter] = []
         decay: list[nn.Parameter] = []
         no_decay: list[nn.Parameter] = []
         for name, param in self.model.named_parameters():
             if not param.requires_grad:
                 continue
+            if use_muon and is_muon_param(name, param):
+                muon.append(param)
             # Decay matrix weights only; never embeddings, norms, or biases.
-            if param.ndim >= 2 and not any(tag in name for tag in ("embed", "norm", "bias")):
+            elif param.ndim >= 2 and not any(tag in name for tag in ("embed", "norm", "bias")):
                 decay.append(param)
             else:
                 no_decay.append(param)
         groups = [
-            {"params": decay, "weight_decay": self.cfg.train.weight_decay},
-            {"params": no_decay, "weight_decay": 0.0},
+            {"params": params, "weight_decay": wd}
+            for params, wd in ((decay, train.weight_decay), (no_decay, 0.0))
+            if params
         ]
         kwargs = dict(
-            lr=self.cfg.train.lr,
-            betas=(self.cfg.train.beta1, self.cfg.train.beta2),
-            eps=self.cfg.train.adam_eps,
+            lr=train.lr,
+            betas=(train.beta1, train.beta2),
+            eps=train.adam_eps,
         )
+        adamw = None
         if self.device.type == "cuda":
             try:
-                return torch.optim.AdamW(groups, fused=True, **kwargs)
+                adamw = torch.optim.AdamW(groups, fused=True, **kwargs)
             except (RuntimeError, TypeError):
                 LOGGER.warning("fused AdamW unavailable; using the standard kernel")
-        return torch.optim.AdamW(groups, **kwargs)
+        if adamw is None:
+            adamw = torch.optim.AdamW(groups, **kwargs)
+        if not use_muon:
+            return adamw
+        if not muon:
+            raise ValueError("--optimizer muon found no hidden-layer matrices")
+        LOGGER.info(
+            "Muon: %d matrices (%d params); AdamW: %d tensors (%d params)",
+            len(muon), sum(p.numel() for p in muon),
+            len(decay) + len(no_decay), sum(p.numel() for p in decay + no_decay),
+        )
+        # Stock Muon hard-codes bfloat16; avoid it unless training in bf16.
+        muon_cls = torch.optim.Muon if train.precision == "bf16" else Float32Muon
+        return MuonAdamW(
+            muon_cls(
+                muon,
+                lr=train.lr,
+                weight_decay=train.weight_decay,
+                momentum=train.muon_momentum,
+                nesterov=train.muon_nesterov,
+                ns_steps=train.muon_ns_steps,
+                adjust_lr_fn=train.muon_adjust_lr_fn,
+            ),
+            adamw,
+        )
 
     def _build_scheduler(self) -> torch.optim.lr_scheduler.LambdaLR:
         return torch.optim.lr_scheduler.LambdaLR(
@@ -4310,6 +4446,14 @@ class Trainer:
         else:
             saved_train = ckpt.get("config", {}).get("train", {})
             self._check_resume_schedule(saved_train, int(ckpt.get("step", 0)))
+            saved_optimizer = saved_train.get("optimizer", "adamw")
+            if saved_optimizer != self.cfg.train.optimizer:
+                raise ValueError(
+                    f"Cannot resume a {saved_optimizer} checkpoint with "
+                    f"--optimizer {self.cfg.train.optimizer}: optimizer states are "
+                    f"incompatible. Resume with --optimizer {saved_optimizer}, or "
+                    "start a new run with --init-checkpoint."
+                )
         state = self._strip_prefixes(dict(state))
         state = self._resize_embeddings(state)
         load_state_strict(self.raw_model, state, path)
@@ -5419,6 +5563,50 @@ def run_self_tests() -> int:
         out = sample_next_token(logits, used, temperature=0.0, repetition_penalty=2.0)
         assert out.squeeze(-1).tolist() == [3, 2], "repetition penalty is not row-wise"
 
+    def test_muon_math() -> None:
+        if not hasattr(torch.optim, "Muon"):
+            return
+        gen = torch.Generator().manual_seed(0)
+        for shape in ((8, 16), (16, 8)):
+            start = torch.randn(shape, generator=gen)
+            grad = torch.randn(shape, generator=gen)
+            param = nn.Parameter(start.clone())
+            param.grad = grad.clone()
+            lr, wd, mu = 0.1, 0.1, 0.95
+            torch.optim.Muon(
+                [param], lr=lr, weight_decay=wd, momentum=mu, nesterov=True,
+                adjust_lr_fn="match_rms_adamw",
+            ).step()
+            # Independent reference: the quintic acts on the singular values.
+            buf = (1 - mu) * grad.double()
+            look = (1 - mu) * grad.double() + mu * buf
+            u, sv, vh = torch.linalg.svd(look / look.norm(), full_matrices=False)
+            for _ in range(5):
+                sv = 3.4445 * sv - 4.7750 * sv**3 + 2.0315 * sv**5
+            expected = (1 - lr * wd) * start.double() - (
+                lr * 0.2 * math.sqrt(max(shape))) * (u * sv) @ vh
+            # Tolerance covers the bfloat16 Newton-Schulz arithmetic.
+            error = (param.detach().double() - expected).norm()
+            moved = (expected - start.double()).norm()
+            assert error / moved < 0.05, float(error / moved)
+
+    def test_float32_muon_matches_torch() -> None:
+        if not hasattr(torch.optim, "Muon"):
+            return
+        gen = torch.Generator().manual_seed(1)
+        for kind in ("match_rms_adamw", "original", "spectral_unclamped"):
+            start = torch.randn(16, 8, generator=gen)
+            stock, ours = nn.Parameter(start.clone()), nn.Parameter(start.clone())
+            opts = [cls([p], lr=0.01, adjust_lr_fn=kind) for cls, p in
+                    ((torch.optim.Muon, stock), (Float32Muon, ours))]
+            for _ in range(3):
+                stock.grad = torch.randn(16, 8, generator=gen)
+                ours.grad = stock.grad.clone()
+                for opt in opts:
+                    opt.step()
+            error = (stock - ours).norm() / (stock - start).norm()
+            assert error < 0.05, float(error)
+
     def test_phase_presets() -> None:
         # A phase preset must not make --resume reset the optimizer and step.
         assert TrainConfig.for_phase("pretrain").reset_optimizer is False
@@ -6018,6 +6206,8 @@ def run_self_tests() -> int:
     check("content holdout and n-gram decontamination", test_doc_bucket_and_decontam)
     check("evaluation coverage accounting", test_eval_accounting)
     check("repetition penalty is per-row", test_repetition_penalty_rows)
+    check("torch Muon step matches an SVD reference", test_muon_math)
+    check("float32 Muon matches torch Muon", test_float32_muon_matches_torch)
     check("phase presets preserve SFT resume state", test_phase_presets)
     check("sharding falls back on single-source datasets", test_shard_fallback)
     check("num_workers CLI override", test_num_workers_cli_override)
