@@ -464,12 +464,16 @@ class TrainConfig(BaseModel):
     beta2: float = Field(default=0.95, ge=0.0, lt=1.0)
     adam_eps: float = Field(default=1e-8, gt=0.0)
     optimizer: Literal["adamw", "muon"] = "adamw"
-    # Used only with optimizer="muon".  "match_rms_adamw" scales each matrix's
-    # LR by 0.2*sqrt(max(shape)), so AdamW-range LRs remain a sensible start;
-    # "original" typically needs a far larger LR.
+    # Used only with optimizer="muon".  Shared train.lr/weight_decay are the
+    # Moonlight defaults with "match_rms_adamw": reuse the AdamW-tuned LR and
+    # weight decay (e.g. 4e-4 for the main d=384 configs, 3e-4 for the d=512
+    # scale configs).  "original" follows Keller Jordan's scaling and typically
+    # needs a much larger LR; "spectral_unclamped" uses sqrt(A/B).
     muon_momentum: float = Field(default=0.95, ge=0.0, lt=1.0)
     muon_nesterov: bool = True
     muon_ns_steps: int = Field(default=5, ge=1, lt=100)
+    muon_ns_coefficients: tuple[float, float, float] = (3.4445, -4.7750, 2.0315)
+    muon_eps: float = Field(default=1e-7, gt=0.0)
     muon_adjust_lr_fn: Literal[
         "match_rms_adamw", "original", "spectral_unclamped"
     ] = "match_rms_adamw"
@@ -4239,9 +4243,13 @@ class Trainer:
         if not muon:
             raise ValueError("--optimizer muon found no hidden-layer matrices")
         LOGGER.info(
-            "Muon: %d matrices (%d params); AdamW: %d tensors (%d params)",
+            "Muon: %d matrices (%d params); AdamW: %d tensors (%d params) | "
+            "lr=%g wd=%g momentum=%g nesterov=%s ns_steps=%d "
+            "adjust_lr_fn=%s",
             len(muon), sum(p.numel() for p in muon),
             len(decay) + len(no_decay), sum(p.numel() for p in decay + no_decay),
+            train.lr, train.weight_decay, train.muon_momentum,
+            train.muon_nesterov, train.muon_ns_steps, train.muon_adjust_lr_fn,
         )
         # Stock Muon hard-codes bfloat16; avoid it unless training in bf16.
         muon_cls = torch.optim.Muon if train.precision == "bf16" else Float32Muon
@@ -4252,6 +4260,8 @@ class Trainer:
                 weight_decay=train.weight_decay,
                 momentum=train.muon_momentum,
                 nesterov=train.muon_nesterov,
+                ns_coefficients=train.muon_ns_coefficients,
+                eps=train.muon_eps,
                 ns_steps=train.muon_ns_steps,
                 adjust_lr_fn=train.muon_adjust_lr_fn,
             ),
@@ -5723,6 +5733,23 @@ def run_self_tests() -> int:
         assert cfg.train.tf32 is False
         assert cfg.save_predictions is False
 
+        muon_cfg = load_experiment(parser.parse_args([
+            "train", "--optimizer", "muon", "--lr", "0.0004",
+            "--muon-momentum", "0.9", "--no-muon-nesterov",
+            "--muon-ns-steps", "4",
+            "--muon-ns-coefficients", "3.1", "-4.0", "1.5",
+            "--muon-eps", "0.000001",
+            "--muon-adjust-lr-fn", "match_rms_adamw",
+        ]))
+        assert muon_cfg.train.optimizer == "muon"
+        assert math.isclose(muon_cfg.train.lr, 0.0004)
+        assert math.isclose(muon_cfg.train.muon_momentum, 0.9)
+        assert muon_cfg.train.muon_nesterov is False
+        assert muon_cfg.train.muon_ns_steps == 4
+        assert muon_cfg.train.muon_ns_coefficients == (3.1, -4.0, 1.5)
+        assert math.isclose(muon_cfg.train.muon_eps, 1e-6)
+        assert muon_cfg.train.muon_adjust_lr_fn == "match_rms_adamw"
+
     def test_wandb_resume_config() -> None:
         parser = build_arg_parser()
         cfg = load_experiment(parser.parse_args([
@@ -6603,6 +6630,60 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--device", type=str, default=None, help="auto, cpu, cuda, cuda:1, mps")
     p.add_argument("--precision", choices=["fp32", "fp16", "bf16"], default=None)
     p.add_argument("--seed", type=int, default=None)
+    p.add_argument(
+        "--train-optimizer", "--optimizer",
+        dest="config_overrides", action=_ConfigOverrideAction,
+        path="train.optimizer", choices=["adamw", "muon"],
+        help="optimizer family: adamw (default) or muon (hidden 2D matrices "
+             "use torch.optim.Muon; embeddings, heads, norms and biases use AdamW)",
+    )
+    p.add_argument(
+        "--train-muon-momentum", "--muon-momentum",
+        dest="config_overrides", action=_ConfigOverrideAction,
+        path="train.muon_momentum", type=float,
+        help="Muon momentum (default: 0.95; used only with --optimizer muon)",
+    )
+    muon_nesterov = p.add_mutually_exclusive_group()
+    muon_nesterov.add_argument(
+        "--train-muon-nesterov", "--muon-nesterov",
+        dest="config_overrides", action=_ConfigOverrideAction,
+        path="train.muon_nesterov", nargs=0, const=True,
+        help="enable Nesterov momentum for Muon (default: enabled)",
+    )
+    muon_nesterov.add_argument(
+        "--no-train-muon-nesterov", "--no-muon-nesterov",
+        dest="config_overrides", action=_ConfigOverrideAction,
+        path="train.muon_nesterov", nargs=0, const=False,
+        help="disable Nesterov momentum for Muon",
+    )
+    p.add_argument(
+        "--train-muon-ns-steps", "--muon-ns-steps",
+        dest="config_overrides", action=_ConfigOverrideAction,
+        path="train.muon_ns_steps", type=int,
+        help="Newton-Schulz iterations for Muon (default: 5)",
+    )
+    p.add_argument(
+        "--train-muon-ns-coefficients", "--muon-ns-coefficients",
+        dest="config_overrides", action=_ConfigOverrideAction,
+        path="train.muon_ns_coefficients", type=float, nargs=3,
+        metavar=("A", "B", "C"),
+        help="quintic Newton-Schulz coefficients for Muon "
+             "(default: 3.4445 -4.7750 2.0315)",
+    )
+    p.add_argument(
+        "--train-muon-eps", "--muon-eps",
+        dest="config_overrides", action=_ConfigOverrideAction,
+        path="train.muon_eps", type=float,
+        help="Muon Newton-Schulz norm clamp (default: 1e-7)",
+    )
+    p.add_argument(
+        "--train-muon-adjust-lr-fn", "--muon-adjust-lr-fn",
+        dest="config_overrides", action=_ConfigOverrideAction,
+        path="train.muon_adjust_lr_fn",
+        choices=["match_rms_adamw", "original", "spectral_unclamped"],
+        help="Muon LR scaling: match_rms_adamw reuses train.lr from AdamW "
+             "(default); original/spectral_unclamped usually need a larger LR",
+    )
     p.add_argument("--resume", action="store_true", help="resume the latest checkpoint")
     hf_group = p.add_mutually_exclusive_group()
     hf_group.add_argument(
