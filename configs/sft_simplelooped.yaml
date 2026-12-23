@@ -1,4 +1,6 @@
-# SFT: simplelooped d=384, initialize from main-simplelooped/best.pt.
+# SFT: simplelooped S64, d=512, L=4, n_passes=16, initialized from main_simplelooped/last.pt.
+# 2,000 steps x 16,384 tokens/step = 32.8M padded tokens; only assistant tokens are supervised.
+
 run_name: sft_simplelooped
 output_dir: runs
 tokenizer_path: modern_reasoning_tokenizer.json
@@ -21,10 +23,10 @@ data:
 model:
   arch: simplelooped
   vocab_size: 16384
-  d_model: 384
-  n_head: 6
+  d_model: 512
+  n_head: 8
   n_kv_head: 2
-  n_layer: 6
+  n_layer: 4
   max_seq_len: 512
   multiple_of: 128
   dropout: 0.0

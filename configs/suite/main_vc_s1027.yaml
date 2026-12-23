@@ -1,8 +1,8 @@
-# Main arm: main_vc (d=512, L=15, seed 1027).
-# 983.0M tokens; main-scale replication arm.
-# LR status: UNTUNED placeholder 0.0003 transferred from Phase 1; replace with tuned family LR.
+# Main arm: main_vc (FLOP-matched vanilla, d=512, L=13, seed 1027).
+# 868.4M tokens (19.3 tokens/param) over 26500 steps; 45.04M parameters; A=13.
+# LR status: UNTUNED placeholder 0.0003; replace with tuned main-scale LR.
 # Automatic HF checkpoint upload enabled (repo lgputs/RIAYN).
-# FLOP-matched compute baseline (15.73M vs 50.68M params, 314.6M vs 983.0M tokens); warmup_ratio standardized to 0.05.
+# FLOP-matched to main_r64 under the actual pass plan (script 2.35e17 vs 2.33e17, +0.9%; full incl. attention ~2.52e17 each, within 0.1%).
 # Shared validation stream: data.val_seed=2024 for every arm and seed.
 
 run_name: main_vc_s1027
@@ -33,7 +33,7 @@ model:
   d_model: 512
   n_head: 8
   n_kv_head: 2
-  n_layer: 15
+  n_layer: 13
   max_seq_len: 512
   multiple_of: 128
   dropout: 0.0
@@ -48,7 +48,7 @@ train:
   min_lr_ratio: 0.01
   warmup_ratio: 0.05
   warmup_steps_override: null
-  steps: 30000
+  steps: 26500
   schedule: wsd
   decay_ratio: 0.2
   decay_start_step: null

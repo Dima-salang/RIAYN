@@ -1,4 +1,11 @@
-# Main: recursive 96 applications, d=384, 314.6M tokens.
+# Main: recursive R64, 64 block applications (L=4, T=4, z=3), d=512.
+# 19.67M unique parameters; 12,000 steps x 32,768 tokens/step = 393.2M tokens (20.0 tokens/param).
+# Parameter- and token-matched with S64 and V4 (d=512, L=4, 19.67M each).
+# Forward-application-matched (A=64) with S64; V4 uses only A=4.
+# deep_supervision=last and truncate_recurrence=true: backward covers only the final outer step
+# (16 block applications), so training FLOPs are lower than S64's full-BPTT 64 applications;
+# use main_vanilla_compute for the iso-FLOP (R64) comparison, not R64 vs S64.
+
 run_name: main_recursive
 output_dir: runs
 tokenizer_path: modern_reasoning_tokenizer.json
@@ -21,10 +28,10 @@ data:
 model:
   arch: recursive
   vocab_size: 16384
-  d_model: 384
-  n_head: 6
+  d_model: 512
+  n_head: 8
   n_kv_head: 2
-  n_layer: 6
+  n_layer: 4
   max_seq_len: 512
   multiple_of: 128
   dropout: 0.0
@@ -41,11 +48,11 @@ model:
 
 train:
   phase: pretrain
-  lr: 0.0004  # float > 0; peak LR unchanged from cosine runs
+  lr: 0.0003
   min_lr_ratio: 0.01  # float in [0, 1]; WSD floor (old cosine value: 0.1)
   warmup_ratio: 0.05  # float in [0, 1]; ignored if warmup_steps_override is set
   warmup_steps_override: null  # int >= 1 or null; overrides warmup_ratio
-  steps: 9600  # int > 0; total optimizer steps
+  steps: 12000
   schedule: wsd  # cosine | wsd
   decay_ratio: 0.2  # float in (0, 1]; WSD cooldown fraction of steps (ignored by cosine)
   decay_start_step: null  # int in [warmup_steps, steps - 1] or null; overrides decay_ratio

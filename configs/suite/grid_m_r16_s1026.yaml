@@ -1,0 +1,100 @@
+# Phase 3b scaling-grid arm: grid_m_r16 (d=512, L=4, T=2, z=1, seed 1026).
+# 393.2M tokens (20.0 tokens/param) over 12000 steps; 19.67M parameters; m=4 (A=16).
+# LR status: UNTUNED placeholder 0.0003; use Phase 1 family optimum or Phase 3b probe before reporting.
+# Scaling stage config; hf_upload=false by default.
+# Middle-size m=1 (main_v4_s*) and m=16 (main_r64_s*) cells are the existing main arms.
+# Shared validation stream: data.val_seed=2024 for every arm and seed.
+
+run_name: grid_m_r16_s1026
+output_dir: runs
+tokenizer_path: modern_reasoning_tokenizer.json
+data:
+  seq_len: 512
+  batch_size: 4
+  grad_accum: 16
+  num_workers: 2
+  prefetch_factor: 2
+  shuffle_buffer: 500
+  val_batches: 50
+  val_seed: 2024
+  holdout_permille: 10
+  decontaminate: true
+  decontaminate_ngram: 13
+  decontaminate_benchmarks:
+  - gsm8k
+  - copa
+  - boolq
+  - ruletaker
+  drop_last: true
+  pin_memory: true
+model:
+  arch: recursive
+  vocab_size: 16384
+  d_model: 512
+  n_head: 8
+  n_kv_head: 2
+  n_layer: 4
+  max_seq_len: 512
+  multiple_of: 128
+  dropout: 0.0
+  attention_dropout: 0.0
+  tie_embeddings: true
+  attention_type: gqa
+  qk_norm: true
+  max_y_steps: 2
+  max_z_steps: 1
+  use_act: false
+  deep_supervision: last
+  truncate_recurrence: true
+  gradient_checkpointing: false
+train:
+  phase: pretrain
+  lr: 0.0003
+  min_lr_ratio: 0.01
+  warmup_ratio: 0.05
+  warmup_steps_override: null
+  steps: 12000
+  schedule: wsd
+  decay_ratio: 0.2
+  decay_start_step: null
+  decay_shape: 1-sqrt
+  ema: true
+  ema_decay: 0.995
+  ema_start_step: 0
+  log_every: 50
+  eval_every: 200
+  checkpoint_every: 200
+  keep_last_n: 3
+  seed: 1026
+  precision: fp16
+  compile: false
+  deterministic: false
+  tf32: true
+  grad_clip: 1.0
+  weight_decay: 0.1
+  beta1: 0.9
+  beta2: 0.95
+  adam_eps: 1.0e-08
+  optimizer: adamw  # adamw | muon; muon reuses train.lr and train.weight_decay
+  muon_momentum: 0.95  # float in [0, 1); used when optimizer=muon
+  muon_nesterov: true  # Nesterov lookahead for Muon
+  muon_ns_steps: 5  # int in [1, 100); Newton-Schulz iterations
+  muon_ns_coefficients: [3.4445, -4.775, 2.0315]  # quintic Newton-Schulz coefficients
+  muon_eps: 0.0000001  # > 0; Newton-Schulz norm clamp
+  muon_adjust_lr_fn: match_rms_adamw  # match_rms_adamw | original | spectral_unclamped
+  label_smoothing: 0.0
+  z_loss: 0.0
+  early_stop_patience: 0
+  resume: false
+  reset_optimizer: false
+  hf_upload: false
+  hf_repo_id: lgputs/RIAYN
+  hf_repo_type: model
+checkpoint_weights: raw
+wandb_project: looped-depth-lm
+wandb_mode: disabled
+wandb_run_id: null
+wandb_resume: false
+eval_limit: null
+save_predictions: true
+eval_temperature: 0.0

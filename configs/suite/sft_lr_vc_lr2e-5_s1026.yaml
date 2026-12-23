@@ -1,4 +1,4 @@
-# Gate 4 SFT LR sweep point: vc, lr=2e-05, seed 1026.
+# Gate 4 SFT LR sweep point: vc, lr=2e-5, seed 1026.
 # Initializes raw weights from runs/main_vc_s1026/last.pt.
 # LR status: SFT SWEEP POINT (tuning run; not for reportable SFT runs); hf_upload=false.
 # Shared validation stream: data.val_seed=2024 for every arm and seed.
@@ -32,7 +32,7 @@ model:
   d_model: 512
   n_head: 8
   n_kv_head: 2
-  n_layer: 15
+  n_layer: 13
   max_seq_len: 512
   multiple_of: 128
   dropout: 0.0
@@ -43,7 +43,7 @@ model:
   gradient_checkpointing: false
 train:
   phase: sft
-  lr: 2.0e-05
+  lr: 2e-5
   min_lr_ratio: 0.01
   warmup_ratio: 0.05
   warmup_steps_override: null

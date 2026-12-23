@@ -1,6 +1,10 @@
-# Main: compute-matched vanilla baseline.
-# d=512, 15 layers, 50.7M parameters, 983M tokens; ~3.0e17 estimated FLOPs,
-# approximately the same compute as main_recursive (2.97e17 FLOPs).
+# Main: FLOP-matched dense vanilla V13 (d=512, L=13, 45.04M parameters).
+# 26,500 steps x 32,768 tokens/step = 868.4M tokens (19.3 tokens/param).
+# Matches main_recursive R64 training FLOPs under the actual pass plan
+# (script estimate ~2.35e17 vs 2.33e17, +0.9%; full estimate including
+# causal attention ~2.52e17 each, within 0.1%); full BPTT over 13 apps.
+# Does not match main_simplelooped S64 FLOPs (S64 backprops all 64 applications).
+
 run_name: main_vanilla_compute
 output_dir: runs
 tokenizer_path: modern_reasoning_tokenizer.json
@@ -26,7 +30,7 @@ model:
   d_model: 512
   n_head: 8
   n_kv_head: 2
-  n_layer: 15
+  n_layer: 13
   max_seq_len: 512
   multiple_of: 128
   dropout: 0.0
@@ -40,9 +44,9 @@ train:
   phase: pretrain
   lr: 0.0003  # float > 0; peak LR unchanged from cosine runs
   min_lr_ratio: 0.01  # float in [0, 1]; WSD floor (old cosine value: 0.1)
-  warmup_ratio: 0.02  # float in [0, 1]; ignored if warmup_steps_override is set
+  warmup_ratio: 0.05
   warmup_steps_override: null  # int >= 1 or null; overrides warmup_ratio
-  steps: 30000  # int > 0; total optimizer steps
+  steps: 26500
   schedule: wsd  # cosine | wsd
   decay_ratio: 0.2  # float in (0, 1]; WSD cooldown fraction of steps (ignored by cosine)
   decay_start_step: null  # int in [warmup_steps, steps - 1] or null; overrides decay_ratio

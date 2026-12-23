@@ -33,7 +33,7 @@ model:
   d_model: 512
   n_head: 8
   n_kv_head: 2
-  n_layer: 15
+  n_layer: 13
   max_seq_len: 512
   multiple_of: 128
   dropout: 0.0

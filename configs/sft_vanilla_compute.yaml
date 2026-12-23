@@ -1,5 +1,6 @@
-# SFT: compute-matched vanilla d=512, 15 layers.
-# Initialize from main_vanilla_compute/best.pt.
+# SFT: FLOP-matched vanilla V13, d=512, L=13, initialized from main_vanilla_compute/last.pt.
+# 2,000 steps x 16,384 tokens/step = 32.8M padded tokens; only assistant tokens are supervised.
+
 run_name: sft_vanilla_compute
 output_dir: runs
 tokenizer_path: modern_reasoning_tokenizer.json
@@ -25,7 +26,7 @@ model:
   d_model: 512
   n_head: 8
   n_kv_head: 2
-  n_layer: 15
+  n_layer: 13
   max_seq_len: 512
   multiple_of: 128
   dropout: 0.0

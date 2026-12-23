@@ -1,4 +1,7 @@
-# Main: parameter-matched vanilla, 6 applications, 314.6M tokens (1/10 compute of recursive).
+# Main: parameter- and token-matched vanilla V4, 4 applications (d=512, L=4).
+# 19.67M unique parameters; 12,000 steps x 32,768 tokens/step = 393.2M tokens (20.0 tokens/param).
+# Same unique blocks, tokens, and data order as R64/S64, but only 4 forward applications; lower compute.
+
 run_name: main_vanilla
 output_dir: runs
 tokenizer_path: modern_reasoning_tokenizer.json
@@ -21,10 +24,10 @@ data:
 model:
   arch: vanilla
   vocab_size: 16384
-  d_model: 384
-  n_head: 6
+  d_model: 512
+  n_head: 8
   n_kv_head: 2
-  n_layer: 6
+  n_layer: 4
   max_seq_len: 512
   multiple_of: 128
   dropout: 0.0
@@ -36,11 +39,11 @@ model:
 
 train:
   phase: pretrain
-  lr: 0.0004  # float > 0; peak LR unchanged from cosine runs
+  lr: 0.0003
   min_lr_ratio: 0.01  # float in [0, 1]; WSD floor (old cosine value: 0.1)
   warmup_ratio: 0.05  # float in [0, 1]; ignored if warmup_steps_override is set
   warmup_steps_override: null  # int >= 1 or null; overrides warmup_ratio
-  steps: 9600  # int > 0; total optimizer steps
+  steps: 12000
   schedule: wsd  # cosine | wsd
   decay_ratio: 0.2  # float in (0, 1]; WSD cooldown fraction of steps (ignored by cosine)
   decay_start_step: null  # int in [warmup_steps, steps - 1] or null; overrides decay_ratio

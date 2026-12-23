@@ -1,4 +1,8 @@
-# Optional scale check: recursive 128 applications, d=512, 157.3M tokens.
+# Optional scale check: recursive R128, d=512, L=8, 30.94M parameters.
+# 18,800 steps x 32,768 tokens/step = 616.0M tokens (20.0 tokens/param).
+# 128 applications (T=4, z=3), deep_supervision=last, truncate_recurrence=true.
+# Same model shape and token budget as grid_l_r128.
+
 run_name: scale_recursive_d512
 output_dir: runs
 tokenizer_path: modern_reasoning_tokenizer.json
@@ -45,7 +49,7 @@ train:
   min_lr_ratio: 0.01  # float in [0, 1]; WSD floor (old cosine value: 0.1)
   warmup_ratio: 0.05  # float in [0, 1]; ignored if warmup_steps_override is set
   warmup_steps_override: null  # int >= 1 or null; overrides warmup_ratio
-  steps: 4800  # int > 0; total optimizer steps
+  steps: 18800
   schedule: wsd  # cosine | wsd
   decay_ratio: 0.2  # float in (0, 1]; WSD cooldown fraction of steps (ignored by cosine)
   decay_start_step: null  # int in [warmup_steps, steps - 1] or null; overrides decay_ratio
