@@ -466,8 +466,8 @@ class TrainConfig(BaseModel):
     optimizer: Literal["adamw", "muon"] = "adamw"
     # Used only with optimizer="muon".  Shared train.lr/weight_decay are the
     # Moonlight defaults with "match_rms_adamw": reuse the AdamW-tuned LR and
-    # weight decay (e.g. 4e-4 for the main d=384 configs, 3e-4 for the d=512
-    # scale configs).  "original" follows Keller Jordan's scaling and typically
+    # weight decay (e.g. 4e-4 for the d=256 pilots, 3e-4 for the d=512 main
+    # and scale configs).  "original" follows Keller Jordan's scaling and typically
     # needs a much larger LR; "spectral_unclamped" uses sqrt(A/B).
     muon_momentum: float = Field(default=0.95, ge=0.0, lt=1.0)
     muon_nesterov: bool = True
