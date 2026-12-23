@@ -482,6 +482,41 @@ is omitted; `train --init-checkpoint` does the same for phase transitions.
 Structural mismatches raise instead of silently random-initializing missing
 blocks.
 
+### Muon optimizer (optional)
+
+`train.optimizer` defaults to `adamw`; enable Muon with `--optimizer muon` or
+`optimizer: muon` in YAML. Hidden 2D matrices use native
+`torch.optim.Muon` (PyTorch >= 2.9), while embeddings, LM/halting heads, norms
+and biases stay on AdamW. Muon shares `train.lr`, the LR schedule and
+`train.weight_decay` with the AdamW groups.
+
+Recommended starting hyperparameters (Moonlight / "Muon is Scalable"):
+
+```yaml
+train:
+  optimizer: muon
+  # Reuse the config's AdamW-tuned peak LR: 4e-4 for the main d=384 configs,
+  # 3e-4 for the d=512 scale configs, and 2e-5 for the SFT placeholders.
+  lr: 0.0004
+  weight_decay: 0.1
+  muon_momentum: 0.95
+  muon_nesterov: true
+  muon_ns_steps: 5
+  muon_ns_coefficients: [3.4445, -4.775, 2.0315]
+  muon_eps: 0.0000001
+  muon_adjust_lr_fn: match_rms_adamw
+```
+
+With `match_rms_adamw`, Muon's update RMS is matched to AdamW's, so the
+recommended LR is the same as the AdamW LR for that model/token budget. The
+matching CLI flags are `--optimizer muon`, `--muon-momentum`,
+`--muon-nesterov` / `--no-muon-nesterov`, `--muon-ns-steps`,
+`--muon-ns-coefficients A B C`, `--muon-eps`, and `--muon-adjust-lr-fn`
+(with `--train-...` aliases). `original` and `spectral_unclamped` use
+different LR scaling and normally need a larger LR; because `train.lr` is
+shared with the AdamW groups, only `match_rms_adamw` is calibrated for direct
+LR reuse.
+
 ## Hugging Face Hub checkpoint storage
 
 Use a private Hugging Face **Dataset** repo such as `<HF_USER>/thesis-runs` as
