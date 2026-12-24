@@ -910,7 +910,7 @@ class WandbLogger:
     def __init__(self, *, run_name: str | None, project: str, entity: str | None,
                  token: str | None, mode: str, tags: Sequence[str] | None,
                  config: dict[str, Any], run_id: str | None = None,
-                 resume: str | None = None) -> None:
+                 resume: str | None = None, group: str | None = None) -> None:
         self.run: Any | None = None
         if mode == "disabled":
             return
@@ -930,6 +930,8 @@ class WandbLogger:
                 init_kwargs["id"] = run_id
             if resume:
                 init_kwargs["resume"] = resume
+            if group:
+                init_kwargs["group"] = group
             self.run = wandb.init(**init_kwargs)
         except Exception as exc:
             LOGGER.warning("W&B logging disabled: %s", exc)
@@ -1007,6 +1009,7 @@ TOKENIZER_CONFIG_FIELDS: dict[str, tuple[str, str]] = {
     "seed": ("seed", "int"),
     "wandb": ("wandb", "bool"),
     "wandb_project": ("wandb_project", "str"),
+    "wandb_group": ("wandb_group", "str_or_none"),
     "wandb_run_name": ("wandb_run_name", "str_or_none"),
     "wandb_entity": ("wandb_entity", "str_or_none"),
     "wandb_tags": ("wandb_tags", "str_list_or_none"),
@@ -1167,7 +1170,8 @@ def cmd_train(args: argparse.Namespace) -> int:
         wb = WandbLogger(run_name=args.wandb_run_name, project=args.wandb_project,
                          entity=args.wandb_entity, token=args.wandb_token, mode=args.wandb_mode,
                          tags=args.wandb_tags, config=wb_config,
-                         run_id=args.wandb_run_id, resume=args.wandb_resume)
+                         run_id=args.wandb_run_id, resume=args.wandb_resume,
+                         group=args.wandb_group)
     last_tick = {"t": 0.0}
 
     def tick(rss: float) -> None:
@@ -1438,6 +1442,8 @@ def build_parser(train_defaults: dict[str, Any] | None = None) -> argparse.Argum
     t.add_argument("--wandb", action="store_true",
                    help="also log corpus/tokenizer metrics to Weights & Biases")
     t.add_argument("--wandb-project", default="looped-lm-tokenizer")
+    t.add_argument("--wandb-group", default=None,
+                   help="W&B group name used to organize related runs")
     t.add_argument("--wandb-run-name", default=None, help="W&B run name (default: auto-generated)")
     t.add_argument("--wandb-run-id", default=None,
                    help="W&B run ID to reuse (with --wandb-resume) or to fix deterministically")
