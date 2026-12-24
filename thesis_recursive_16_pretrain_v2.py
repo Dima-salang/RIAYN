@@ -590,6 +590,7 @@ class ExperimentConfig(BaseModel):
     train: TrainConfig = Field(default_factory=TrainConfig)
 
     wandb_project: str = "looped-depth-lm"
+    wandb_group: str | None = None
     wandb_mode: Literal["online", "offline", "disabled"] = "disabled"
     wandb_run_id: str | None = None
     wandb_resume: bool | Literal["allow", "must", "never", "auto"] = False
@@ -3760,7 +3761,8 @@ class Logger:
     def __init__(self, project: str, run_name: str, mode: str, config: dict,
                  job_type: str = "train", run_id: str | None = None,
                  resume: bool | str | None = None,
-                 metrics_path: str | Path | None = None):
+                 metrics_path: str | Path | None = None,
+                 group: str | None = None):
         self.run = None
         self._wandb = None
         self._run_name = run_name
@@ -3797,6 +3799,8 @@ class Logger:
             init_kwargs["id"] = run_id
         if resume:
             init_kwargs["resume"] = "allow" if resume is True else resume
+        if group:
+            init_kwargs["group"] = group
         try:
             self.run = wandb.init(**init_kwargs)
         except Exception as exc:
@@ -5754,16 +5758,18 @@ def run_self_tests() -> int:
         parser = build_arg_parser()
         cfg = load_experiment(parser.parse_args([
             "train", "--wandb-mode", "online", "--wandb-run-id", "run-42",
-            "--wandb-resume",
+            "--wandb-resume", "--wandb-group", "sweep-lr",
         ]))
         assert cfg.wandb_run_id == "run-42"
         assert cfg.wandb_resume == "allow"
+        assert cfg.wandb_group == "sweep-lr"
         cfg = load_experiment(parser.parse_args([
             "train", "--wandb-run-id", "run-42", "--wandb-resume", "must",
         ]))
         assert cfg.wandb_resume == "must"
         cfg = load_experiment(parser.parse_args(["train"]))
         assert cfg.wandb_run_id is None and cfg.wandb_resume is False
+        assert cfg.wandb_group is None
         with tempfile.TemporaryDirectory(prefix="wandb-cfg-") as tmp:
             path = Path(tmp) / "cfg.json"
             path.write_text(json.dumps({
@@ -6710,6 +6716,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-wandb", action="store_true")
     p.add_argument("--wandb-mode", choices=["online", "offline", "disabled"], default=None)
     p.add_argument("--wandb-project", type=str, default=None)
+    p.add_argument("--wandb-group", type=str, default=None,
+                   help="W&B group name used to organize related runs")
     p.add_argument("--wandb-run-id", type=str, default=None,
                    help="W&B run ID to reuse (with --wandb-resume) or to fix deterministically")
     p.add_argument(
@@ -6822,6 +6830,8 @@ def load_experiment(args: argparse.Namespace) -> ExperimentConfig:
         cfg.wandb_mode = args.wandb_mode
     if args.wandb_project:
         cfg.wandb_project = args.wandb_project
+    if args.wandb_group:
+        cfg.wandb_group = args.wandb_group
     if args.wandb_run_id:
         cfg.wandb_run_id = args.wandb_run_id
     if args.wandb_resume is not None:
@@ -7152,6 +7162,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 cfg.wandb_mode if rank == 0 else "disabled",
                 cfg.to_dict(), job_type=cfg.train.phase,
                 run_id=cfg.wandb_run_id, resume=cfg.wandb_resume,
+                group=cfg.wandb_group,
                 metrics_path=(out_dir / "metrics.jsonl") if rank == 0 else None,
             )
             try:
