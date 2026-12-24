@@ -81,6 +81,7 @@ train:
 
 checkpoint_weights: auto  # auto | raw | ema; weights read by eval/mine/--init-checkpoint (resume is always raw)
 wandb_project: looped-depth-lm
+wandb_group: null
 wandb_mode: disabled
 wandb_run_id: null
 wandb_resume: false

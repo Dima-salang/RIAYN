@@ -92,6 +92,7 @@ train:
   hf_repo_type: model
 checkpoint_weights: raw
 wandb_project: looped-depth-lm
+wandb_group: null
 wandb_mode: disabled
 wandb_run_id: null
 wandb_resume: false

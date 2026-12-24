@@ -59,6 +59,7 @@ seed: 1026
 # ---- optional Weights & Biases (orchestrator only; standard logging always runs) ----
 wandb: false
 wandb_project: looped-lm-tokenizer
+wandb_group: null
 wandb_run_name: tokenizer-16k-train
 wandb_run_id: null       # reuse this run id across restarts (with wandb_resume)
 wandb_entity: null
